@@ -1,0 +1,217 @@
+# Running on Cloudera Base 7.3.2
+
+How the feature store maps onto a cloudera-ce-aws single node, what `install.sh` sets up, and
+what to do when something goes wrong. The overview and demo are in the [README](../README.md).
+
+## What the cluster gives us
+
+cloudera-ce-aws deploys an unsecured single node (no Kerberos, TLS or Ranger), RHEL 9, FQDN
+`<name_prefix>-node-01.cldr.arpa`. This repo uses these services as they are:
+
+| Service | Endpoint | Used for |
+|---|---|---|
+| Kafka | `$FQDN:9092` PLAINTEXT | the event topics and `risk_scores` |
+| ZooKeeper | `$FQDN:2181` | Fluss coordination (configured by cloudera-ce-aws) |
+| HDFS | `hdfs://$FQDN:8020` | Fluss remote storage, Iceberg data, Flink checkpoints |
+| Hive Metastore | `thrift://$FQDN:9083` | the Iceberg catalog (Flink writes, Fluss tiering, Impala reads) |
+| YARN | RM `:8088` | the Flink session and the Fluss tiering service |
+| Flink (CSA 1.20) | `/opt/cloudera/parcels/FLINK/lib/flink` | jobs, SQL Gateway, `yarn-session.sh` |
+| Fluss 1.0 server | coordinator `:9123`, tablet `:9124` | systemd units `fluss-coordinator`, `fluss-tablet` |
+| Fluss tiering | YARN app `fluss-tiering-service` | copies tiered Fluss tables to Iceberg |
+| Impala, Hue | `:21050`, `:8888` | SQL over the Iceberg tier |
+
+cloudera-ce-aws already copies the Kafka, Iceberg, Hive and Fluss connector jars into Flink's
+`lib/` (its `flink_libs` tag). `install.sh` adds only what is missing, into
+`/opt/feature-lake/flink-lib`, shipped to the session with `yarn-session.sh -t`:
+
+- `flink-sql-connector-postgres-cdc-3.2.1.jar`
+- `flink-connector-jdbc-3.4.0-1.20.jar`
+- `postgresql-42.7.4.jar`
+
+## What install.sh adds
+
+| Piece | Where | Notes |
+|---|---|---|
+| `feature-lake.env` | `/opt/feature-lake` | endpoints and ports, detected once. Delete it to detect again. |
+| Kafka topics | `bets`, `bet_settlements`, `login_events`, `risk_scores`, `risk_scores_flask` | 4 partitions, replication 1 |
+| HDFS | `/feature-lake/{checkpoints,savepoints}`, `/user/ec2-user` | |
+| PostgreSQL | `:5433`, data in `/var/lib/pgsql/feature-lake`, unit `feature-lake-postgres` | `wal_level=logical` for CDC; Cloudera Manager's PostgreSQL is not touched |
+| Flink session | YARN app `feature-lake-session`, REST/UI pinned to `:18081` | JM 2 GB, TM 6 GB, 12 slots, checkpoints every 60 s to HDFS |
+| SQL Gateway | `:8083`, a local Java process bound to the session | own config without a checkpoint interval (see below) |
+| Python venv | `/opt/feature-lake/venv` (python3.11) | flask, kafka-python, pyfluss 1.0, pyiceberg, onnxruntime, scikit-learn |
+| Grafana OSS 11.3 | `/opt/feature-lake/grafana`, `:3000` | anonymous Admin, provisioned dashboard and datasource |
+| Apps | `/opt/feature-lake/app` | SQL editor `:8094`, outliers `:9050`, inference `:9051`, homepage `:8000`, baseline generator |
+| Iceberg database | Hive database `betting` | created by Fluss tiering on the first commit |
+
+The SQL in `flink_sql/` holds `${VAR}` placeholders; `bin/render.sh` fills them from
+`feature-lake.env` into `/opt/feature-lake/sql`. Only a fixed list of variables is substituted,
+so Fluss's `bets$lake` survives.
+
+### The jobs
+
+`bin/submit_sql.py` runs each file through the SQL Gateway in one session, with
+`01_sources_and_catalogs.sql` as the init file. A job whose `pipeline.name` is already running
+is skipped, so reruns never duplicate.
+
+| Order | File | Jobs |
+|---|---|---|
+| 1 | `02_fluss_feature_store.sql` | none: creates `fluss.betting.player_feature_store` |
+| 2 | `03_ingest_to_fluss.sql` (complete) | `ingest-kafka-to-fluss` |
+| 3 | `04_cdc_dimensions.sql` | `jobA-cdc-dimensions` |
+| 4 | `05_feature_calculations.sql` | `jobB1-bet-velocity`, `jobC2-loss-streak`, `jobD-geo-mismatches` |
+| 5 | `06_risk_scoring_inference.sql` | `risk-scoring-kafka`, `risk-score-log-postgres` |
+| 6 | cancel `risk-scoring-kafka`, then `08_add_feature_avg_stake.sql` (complete) | `jobE-avg-stake-7d`, `risk-scoring-kafka-v2` |
+
+Complete mode ends with 8 running jobs, simple mode with 6. The tiering service is its own YARN
+application, not a job in the session.
+
+## Gotchas
+
+- **Fluss server off by default.** `single_node_enable_fluss_server` is `false` in
+  cloudera-ce-aws. Preflight fails on `:9123` with the fix: set it to `true` and run
+  `./start.sh cluster --tags fluss` from the cloudera-ce-aws checkout.
+- **Stable Flink URL.** A YARN session's JobManager normally gets a random REST port, which
+  goes stale after a restart. The session pins `rest.bind-port: 18081`;
+  `/opt/feature-lake/run/flink_url` holds the URL in use (the YARN proxy URL if the port was
+  taken).
+- **Checkpoints and interactive queries.** The session checkpoints every 60 s, but the SQL
+  Gateway uses its own config without a checkpoint interval, so a `SELECT` in the editor
+  returns rows at once instead of waiting for a checkpoint. The jobs that need checkpoints
+  (Fluss and JDBC sinks commit on them) set the interval themselves.
+- **Tiering runs as `flink`.** cloudera-ce-aws starts the tiering service as the `flink`
+  user; `install.sh` resubmits it if it is missing or broken (below). The SQL editor shows
+  its state from the ResourceManager REST API and cannot start it.
+- **CSA ignores `-D` on `flink run -t yarn-per-job`.** Neither `yarn.application.name` nor
+  `yarn.ship-files` applies, so cloudera-ce-aws's tiering app shows up as "Flink per-job
+  cluster". `bin/tiering_app.py` finds it by the job it runs ("Fluss Lake Tiering Service"),
+  and `install.sh` submits with the YARN CLI flags instead (`-m yarn-cluster -ynm -yt`).
+- **Avro 1.11 vs 1.12.** Fluss 1.0's Iceberg writer calls `LogicalTypes.timestampNanos()`
+  (Avro 1.12), but the Flink parcel's `lib/avro-1.11.5.jar` comes first: tiering fails every
+  round and nothing reaches Iceberg. Shipped jars sort ahead of `lib/`, so the tiering
+  service ships `/opt/feature-lake/avro-lib/avro-1.12.0.jar` (`-yt`) and the session ships it
+  in `flink-lib/`. `install.sh` replaces a tiering app that shows this error.
+- **The Iceberg files belong to `fluss:hive`, mode 660/770.** The Fluss servers create the
+  tables, the tiering service (`flink`) and the session (`ec2-user`) must read them.
+  `install.sh` adds HDFS ACLs (with defaults, so new files inherit) on
+  `/warehouse/tablespace/external/hive/betting.db` right after 03 creates the tables.
+- **HttpClient missing from Fluss's Iceberg plugin.** The CDH Hive Metastore client needs
+  Apache HttpClient: without it, creating a tiered table fails with "Failed to connect to
+  Hive Metastore" (`NoClassDefFoundError: org/apache/http/HttpRequestInterceptor`, only
+  visible when the plugin is loaded by hand). `install.sh` links CDH's httpclient and
+  httpcore into `/opt/fluss/plugins/iceberg` and restarts the Fluss servers once.
+- **Fluss coordinator stuck as standby.** When the coordinator's ZooKeeper session
+  expires (a 30 s stall was enough), Fluss 1.0 drops leadership and never runs for
+  election again. Port 9123 stays open, but every client fails with
+  `NotCoordinatorLeaderException: This coordinator server is not the current leader`.
+  `install.sh` and `uninstall.sh` check for `/fluss/coordinators/active` in ZooKeeper
+  and restart `fluss-coordinator` if it is missing. By hand:
+  `sudo systemctl restart fluss-coordinator`.
+- **Two Iceberg builds in Flink `lib/`.** `fluss-lake-iceberg` bundles Iceberg, next to
+  Cloudera's `iceberg-flink-runtime`. The SQL Gateway therefore gets the containers' exact
+  classpath order (shipped `flink-lib/`, then `lib/`, sorted); a `lib/*` wildcard made lake
+  reads fail with `InvalidClassException: org.apache.iceberg.BaseFile`.
+- **Batch queries need framework off-heap memory.** The batch-shuffle pool (64 MB) comes
+  from framework off-heap memory, which the streaming jobs already fill at the 128 MB
+  default. The session sets `taskmanager.memory.framework.off-heap.size: 384m`.
+- **SQL Gateway port.** The gateway falls back to `rest.bind-port` for its own endpoint, so
+  its config drops the session's `rest.bind-port: 18081` and sets
+  `sql-gateway.endpoint.rest.bind-port`.
+- **Timezones.** Everything runs in UTC (`table.local-time-zone`, the generators get `TZ=UTC`):
+  the generators write naive timestamps that the jobs read as UTC.
+- **Impala sees new data late.** The tiered tables are written by Fluss through the Hive
+  Metastore, not by Impala: run `INVALIDATE METADATA betting.<table>` (or `REFRESH`) before
+  querying.
+- **Logical replication slots.** Job A holds `flink_cdc_players_slot` and
+  `flink_cdc_wallets_slot`. An ad hoc CDC query needs its own `slot.name`, or it fights job A
+  for the slot. `uninstall.sh --data` drops the instance and the slots with it.
+- **Port 8084 is Cloudera Manager's.** The Event Server of the Cloudera Management Service
+  listens on 8084, so the SQL editor uses 8094.
+- **YARN memory.** The session needs about 8 GB plus the tiering service. Preflight warns
+  below 10 GB available; stop other YARN apps or reduce `taskmanager.memory.process.size` in
+  `bin/flink-session.sh`.
+
+## Iceberg REST Catalog (optional)
+
+Cloudera 7.3.2 serves an Iceberg REST Catalog from the Hive Metastore (Cloudera Manager: Hive
+Metastore > Configuration > Enable REST Catalog Service). cloudera-ce-aws does not enable it.
+Writes never use it; it is a read path for external engines.
+
+On the first run `install.sh` probes `http://$FQDN:8090` (and the `/icecli`, `/iceberg`, `/hms`
+prefixes) for `/v1/config`, and stores the first that answers as `ICEBERG_REST_URI`. With it:
+
+- `07_analytics_and_monitoring.sql` has an `iceberg_rest` catalog for Flink reads.
+- `bin/training_set.py` reads `betting.bets` and `betting.bet_settlements` with pyiceberg.
+  Without it, the script prints the equivalent Flink batch query instead.
+
+If you enable the REST Catalog after installing, set `ICEBERG_REST_URI` in
+`/opt/feature-lake/feature-lake.env` (plus `ICEBERG_REST_WAREHOUSE` or `ICEBERG_REST_TOKEN` if
+your endpoint needs them) and rerun `./install.sh`.
+
+## Operating it
+
+```bash
+bin/services.sh status                 # the apps
+bin/services.sh restart inference      # one app
+bin/flink-session.sh status            # YARN session and SQL Gateway
+tail -f /opt/feature-lake/logs/*.log
+sudo systemctl status feature-lake-postgres fluss-coordinator fluss-tablet
+yarn application -list
+```
+
+### A job failed
+
+The Flink UI on `:18081` shows the exception. Jobs restart with exponential backoff (10 s to
+2 min). If one stays failed, cancel it in the UI and rerun `./install.sh`: it redeploys the
+missing job only.
+
+### The session is gone (YARN or node restart)
+
+```bash
+./install.sh
+```
+
+It starts a new session and a new gateway, then resubmits every job. Fluss tables and the
+Iceberg tier are kept. The ingest job resumes from the Kafka offsets it committed at its
+last checkpoint, so at most a minute of events lands in the log tables twice; the other
+jobs read Fluss from the latest offset.
+
+### Reset from scratch
+
+```bash
+./uninstall.sh --data -y
+./install.sh
+```
+
+`--data` drops, in order: `fluss.betting` (through the gateway, before the session stops),
+the session and gateway, the Kafka topics and consumer groups, the Hive database `betting`
+(through Impala), `/feature-lake` on HDFS, and the PostgreSQL instance. The Fluss servers and
+the tiering service stay; they belong to cloudera-ce-aws.
+
+To switch between complete and simple mode, reset: `./install.sh --reset` or
+`./install.sh --reset --simple`.
+
+## Deployed on onenode-node-01 (2026-12-05)
+
+CDP 7.3.2 SP2 single node from cloudera-ce-aws (Flink 1.20.5-csa1.18.2, Fluss 1.0.0 server
+added with `--tags fluss`, YARN container memory raised to 24 GB). Verified:
+
+- All 8 jobs RUNNING with checkpoints every 60 s and no restarts; the session takes 8 GB of
+  YARN, the tiering service 3 GB.
+- Every bet scored about 0.5 s after its event time; the inference API reads the same rows
+  through pyfluss in about 100 ms, with the ONNX model loaded.
+- The outlier generator: `BOT_001` and `GEO_001` → FRAUD_HIGH, `STREAK_001` → RG_ALERT,
+  `SPIKE_001` → STAKE_SPIKE, in PostgreSQL and in Grafana.
+- Tiering: `betting.bets`, `bet_settlements`, `login_events` in Iceberg, queried from Impala;
+  the union read (`fluss.betting.bets` vs `bets$lake`) and the point-in-time training set
+  from 07 in the SQL Gateway.
+
+Found and fixed on the way (all now in the scripts): port 8084 taken by Cloudera Manager,
+the gateway/JobManager port clash, HttpClient in the Fluss Iceberg plugin, the HDFS ACLs,
+the Avro clash, the ignored `-D` options, the gateway classpath order, batch off-heap
+memory, the ingest replay on restart, and two outlier generator timing bugs (GEO's bet
+was scored before its second login counted; STREAK emitted the streak with no bet after
+it, and with 9 bets tripped BOT_VELOCITY first).
+
+Still open: the Iceberg REST Catalog path (`bin/training_set.py` against it) was not tested,
+since cloudera-ce-aws does not enable it. The HttpClient, Avro and ACL fixes belong in
+cloudera-ce-aws's Fluss play too.

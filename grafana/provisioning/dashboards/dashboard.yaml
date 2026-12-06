@@ -1,0 +1,12 @@
+apiVersion: 1
+
+# Template: bin/render.sh fills in ${FL_HOME}.
+providers:
+  - name: betting-features
+    orgId: 1
+    folder: ''
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 10
+    options:
+      path: ${FL_HOME}/app/grafana/provisioning/dashboards

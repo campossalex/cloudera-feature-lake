@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# Deploy the real-time feature store on a Cloudera Base 7.3.2 single node built by
+# cloudera-ce-aws. Run it on the node, as ec2-user (needs sudo):
+#
+#   git clone <this repo> cloudera-feature-lake && cd cloudera-feature-lake && ./install.sh
+#
+#   ./install.sh                  complete mode: Kafka → Fluss log tables (tiered to Iceberg)
+#                                 → features → scoring, plus avg_stake_7d from lake history
+#   ./install.sh --simple         simple mode: the feature jobs read Kafka directly, no lake
+#   ./install.sh --services-only  set everything up and start the apps, deploy no Flink job
+#                                 (build the pipeline yourself in the SQL editor)
+#   ./install.sh --reset          ./uninstall.sh --data first, then install from scratch
+#
+# Idempotent: rerun it after a `git pull` to upgrade. Running jobs are left alone; missing
+# ones are deployed. Cluster endpoints are detected once and kept in
+# /opt/feature-lake/feature-lake.env (delete it to detect them again).
+#
+# Prerequisites (cloudera-ce-aws config.yml): single_node_enable_flink: true (default),
+# single_node_enable_fluss: true (default) and single_node_enable_fluss_server: true.
+set -euo pipefail
+cd "$(dirname "$0")"
+. bin/common.sh
+
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+NEW_MODE=complete SERVICES_ONLY=0 RESET=0
+for a in "$@"; do
+  case $a in
+    --simple) NEW_MODE=simple ;;
+    --services-only) SERVICES_ONLY=1 ;;
+    --reset) RESET=1 ;;
+    -h|--help) usage 0 ;;
+    *) echo "unknown option: $a" >&2; usage 1 ;;
+  esac
+done
+
+if [ "$RESET" = 1 ]; then ./uninstall.sh --data -y; fi
+
+# ── 1. Preflight ─────────────────────────────────────────────────────────────
+log "Checking the cluster on $FQDN"
+need() { port_open "$FQDN" "$2" && ok "$1 :$2" || die "$1 is not reachable on $FQDN:$2 ${3:-}"; }
+need Kafka 9092
+need ZooKeeper 2181
+need "Hive Metastore" 9083
+need "HDFS NameNode" 8020
+need "Fluss coordinator" 9123 "- set single_node_enable_fluss_server: true in cloudera-ce-aws config.yml and run: ./start.sh cluster --tags fluss"
+fluss_leader_check
+
+# The CDH Hive Metastore client needs Apache HttpClient, which Fluss's Iceberg plugin
+# does not ship (cloudera-ce-aws 2026-12): creating a tiered table then fails with
+# "Failed to connect to Hive Metastore" (NoClassDefFoundError org/apache/http/...).
+# Link the CDH jars into the plugin and restart the Fluss servers once.
+FLUSS_ICEBERG_PLUGIN=/opt/fluss/plugins/iceberg
+if [ -d "$FLUSS_ICEBERG_PLUGIN" ] && ! compgen -G "$FLUSS_ICEBERG_PLUGIN/httpclient-*.jar" >/dev/null; then
+  log "Adding HttpClient to Fluss's Iceberg plugin"
+  for pat in 'httpclient-4.5.*.jar' 'httpcore-4.4.*.jar'; do
+    # shellcheck disable=SC2012  # plain jar names
+    jar=$(ls /opt/cloudera/parcels/CDH/jars/$pat 2>/dev/null | sort -V | tail -1)
+    [ -n "$jar" ] || die "no $pat in /opt/cloudera/parcels/CDH/jars"
+    sudo ln -sf "$jar" "$FLUSS_ICEBERG_PLUGIN/"
+  done
+  sudo systemctl restart fluss-coordinator fluss-tablet
+  for _ in $(seq 60); do port_open "$FQDN" 9123 && port_open "$FQDN" 9124 && break; sleep 2; done
+  ok "httpclient and httpcore linked; Fluss servers restarted"
+fi
+[ -d "$FLINK_HOME/lib" ] || die "Flink not found in $FLINK_HOME (single_node_enable_flink: true)"
+for j in fluss-flink-1.20-1.0.0.jar fluss-lake-iceberg-1.0.0.jar iceberg-flink-runtime-1.20 flink-sql-connector-kafka; do
+  ls "$FLINK_HOME"/lib/"$j"* >/dev/null 2>&1 || die "$j missing in $FLINK_HOME/lib: rerun cloudera-ce-aws with ./start.sh cluster --tags flink_libs"
+done
+ok "Flink parcel with the Fluss, Iceberg and Kafka jars"
+yarn node -list >/dev/null 2>&1 || die "YARN does not answer (yarn node -list)"
+avail=$(curl -fs "http://$FQDN:8088/ws/v1/cluster/metrics" | python3 -c 'import json,sys; print(json.load(sys.stdin)["clusterMetrics"]["availableMB"])' 2>/dev/null || echo 0)
+if [ "$avail" -lt 10240 ]; then warn "YARN has ${avail} MB free; the session needs ~8.5 GB (JM 2g + TM 6g)"; else ok "YARN: ${avail} MB free"; fi
+for t in curl rsync envsubst java hadoop kafka-topics; do command -v $t >/dev/null || die "$t not found"; done
+PYTHON=${PYTHON:-$(command -v python3.11 || command -v python3.12 || true)}
+[ -n "$PYTHON" ] || die "python3.11 not found"
+
+sudo mkdir -p "$FL_HOME" && sudo chown "$(id -un):$(id -gn)" "$FL_HOME"
+mkdir -p "$RUN" "$LOGS"
+
+# ── 2. Environment file ──────────────────────────────────────────────────────
+if [ ! -f "$FL_HOME/feature-lake.env" ]; then
+  log "Writing $FL_HOME/feature-lake.env"
+  # Optional: Cloudera's Iceberg REST Catalog (Hive Metastore > "Enable REST Catalog
+  # Service", default port 8090). Used for reads only; skipped when it does not answer.
+  rest=${ICEBERG_REST_URI:-}
+  if [ -z "$rest" ]; then
+    for p in "" /icecli /iceberg /hms; do
+      code=$(curl -s -o /dev/null -w '%{http_code}' "http://$FQDN:8090$p/v1/config" || true)
+      if [ "$code" = 200 ] || [ "$code" = 401 ]; then rest="http://$FQDN:8090$p"; break; fi
+    done
+  fi
+  if [ -n "$rest" ]; then ok "Iceberg REST Catalog at $rest"; else ok "Iceberg REST Catalog not enabled (optional; reads go through the Hive Metastore)"; fi
+  cat > "$FL_HOME/feature-lake.env" <<EOF
+# Written by install.sh on $(date -u +%FT%TZ). Edit and rerun ./install.sh to apply.
+MODE=$NEW_MODE
+FQDN=$FQDN
+KAFKA_BOOTSTRAP=$FQDN:9092
+FLUSS_BOOTSTRAP=$FQDN:9123
+HMS_URI=thrift://$FQDN:9083
+HDFS_NN=hdfs://$FQDN:8020
+ICEBERG_WAREHOUSE=hdfs://$FQDN:8020/warehouse/tablespace/external/hive
+ICEBERG_REST_URI=$rest
+PG_HOST=$FQDN
+PG_PORT=$PG_PORT
+PYTHON=$PYTHON
+GATEWAY_PORT=$GATEWAY_PORT
+EDITOR_PORT=$EDITOR_PORT
+FLINK_REST_PORT=$FLINK_REST_PORT
+GRAFANA_PORT=$GRAFANA_PORT
+HOMEPAGE_PORT=$HOMEPAGE_PORT
+OUTLIERS_PORT=$OUTLIERS_PORT
+INFERENCE_PORT=$INFERENCE_PORT
+EOF
+fi
+set -a; . "$FL_HOME/feature-lake.env"; set +a
+if [ "$MODE" != "$NEW_MODE" ]; then
+  hint="./install.sh --reset"; [ "$NEW_MODE" = simple ] && hint="$hint --simple"
+  die "installed in $MODE mode; switching to $NEW_MODE needs a clean slate: $hint"
+fi
+export MODE PYTHON
+
+# ── 3. Render SQL and app config ─────────────────────────────────────────────
+log "Rendering SQL and app config ($MODE mode)"
+bin/render.sh
+
+# ── 4. HDFS ──────────────────────────────────────────────────────────────────
+log "Preparing HDFS"
+U=$(id -un)
+sudo -u hdfs hdfs dfs -mkdir -p "/user/$U" /feature-lake/checkpoints /feature-lake/savepoints
+sudo -u hdfs hdfs dfs -chown "$U" "/user/$U"
+sudo -u hdfs hdfs dfs -chown -R "$U:hadoop" /feature-lake
+ok "/user/$U, /feature-lake/{checkpoints,savepoints}"
+
+# ── 5. Kafka topics ──────────────────────────────────────────────────────────
+log "Creating Kafka topics"
+existing=$(kafka-topics --bootstrap-server "$KAFKA_BOOTSTRAP" --list 2>/dev/null || true)
+for t in bets bet_settlements login_events risk_scores risk_scores_flask; do
+  if grep -qx "$t" <<<"$existing"; then ok "$t (exists)"; continue; fi
+  kafka-topics --bootstrap-server "$KAFKA_BOOTSTRAP" --create --topic "$t" \
+    --partitions 4 --replication-factor 1 >/dev/null 2>&1 && ok "$t" || die "could not create topic $t"
+done
+
+# ── 6. PostgreSQL :5433 ──────────────────────────────────────────────────────
+log "PostgreSQL for the betting database (port $PG_PORT)"
+bin/postgres.sh setup
+
+# ── 7. Python venv, Grafana ──────────────────────────────────────────────────
+log "Python venv and Grafana"
+bin/services.sh setup
+
+# ── 8. Flink session + SQL Gateway ───────────────────────────────────────────
+log "Flink YARN session and SQL Gateway"
+bin/flink-session.sh start
+FLINK_URL=$(cat "$RUN/flink_url")
+export GATEWAY_URL=http://localhost:$GATEWAY_PORT FLINK_URL SQL_DIR=$FL_HOME/sql
+
+# ── 9. Fluss tiering service (complete mode) ─────────────────────────────────
+if [ "$MODE" = complete ]; then
+  log "Fluss tiering service"
+  tid=$(python3 bin/tiering_app.py "http://$FQDN:8088" || true)
+  if [[ $tid == *avro-broken ]]; then
+    # Submitted without Avro 1.12 (e.g. by cloudera-ce-aws): it fails on every tiering
+    # round and never commits. Replace it.
+    warn "tiering service ${tid%% *} fails on the Avro 1.11/1.12 clash: replacing it"
+    sudo -u flink yarn application -kill "${tid%% *}" >/dev/null 2>&1 || true
+    tid=
+  fi
+  if [ -n "$tid" ]; then
+    ok "Fluss tiering service is running on YARN ($tid)"
+  else
+    # The submission cloudera-ce-aws makes (single_node_fluss_start_tiering), plus Avro
+    # 1.12: Fluss's Iceberg writer needs it and the parcel's lib/avro-1.11.5.jar would win.
+    # CSA's `flink run -t yarn-per-job` ignores -D options (yarn.ship-files and
+    # yarn.application.name never apply), so use the YARN CLI flags: -yt ships a directory,
+    # localized as avro-lib/, which sorts ahead of lib/ on the container classpath.
+    AVRO_LIB=$FL_HOME/avro-lib
+    mkdir -p "$AVRO_LIB"
+    [ -s "$AVRO_LIB/avro-1.12.0.jar" ] || cp /opt/cloudera/parcels/CDH/jars/avro-1.12.0.jar "$AVRO_LIB/" 2>/dev/null \
+      || curl -fsSL -o "$AVRO_LIB/avro-1.12.0.jar" https://repo1.maven.org/maven2/org/apache/avro/avro/1.12.0/avro-1.12.0.jar
+    chmod 755 "$AVRO_LIB"; chmod 644 "$AVRO_LIB"/*.jar
+    # shellcheck disable=SC2024  # the log is ours (ec2-user), only the submission runs as flink
+    sudo -u flink bash -lc "cd /tmp && flink run -m yarn-cluster -d -ynm fluss-tiering-service -yt $AVRO_LIB \
+      $FLINK_HOME/opt/fluss-flink-tiering-1.0.0.jar \
+      --fluss.bootstrap.servers $FLUSS_BOOTSTRAP --datalake.format iceberg \
+      --datalake.iceberg.type hive --datalake.iceberg.uri $HMS_URI \
+      --datalake.iceberg.warehouse $ICEBERG_WAREHOUSE" >"$LOGS/tiering-submit.log" 2>&1 \
+      && ok "submitted the Fluss tiering service" \
+      || warn "could not submit the tiering service: see $LOGS/tiering-submit.log (job E will only see what Fluss holds)"
+  fi
+fi
+
+# ── 10. Apps ─────────────────────────────────────────────────────────────────
+log "Starting the apps"
+bin/services.sh start
+
+# ── 11. Flink jobs ───────────────────────────────────────────────────────────
+PY=$FL_HOME/venv/bin/python
+if [ "$SERVICES_ONLY" = 1 ]; then
+  log "--services-only: no Flink job deployed. Build the pipeline in the SQL editor (/pipeline)."
+else
+  log "Deploying the Flink jobs"
+  if [ "$MODE" = complete ]; then
+    $PY bin/submit_sql.py run 02_fluss_feature_store.sql 03_ingest_to_fluss.sql
+    # The Fluss servers create the Iceberg tables as fluss:hive, mode 660/770. The tiering
+    # service runs as flink and the Flink session (job E's union read) as ec2-user: give
+    # them access, inherited by every file tiering writes later.
+    LAKE_DB=/warehouse/tablespace/external/hive/betting.db
+    sudo -u hdfs hdfs dfs -setfacl -R -m "user:flink:rwx,user:$(id -un):r-x,default:user:flink:rwx,default:user:$(id -un):r-x" "$LAKE_DB" \
+      && ok "HDFS ACLs on $LAKE_DB for flink and $(id -un)" || warn "could not set ACLs on $LAKE_DB: tiering may fail to read it"
+    $PY bin/submit_sql.py run 04_cdc_dimensions.sql 05_feature_calculations.sql 06_risk_scoring_inference.sql
+    # 08 replaces the scorer with v2 (STAKE_SPIKE); two scorers would double every score.
+    $PY bin/submit_sql.py cancel risk-scoring-kafka
+    $PY bin/submit_sql.py run 08_add_feature_avg_stake.sql
+    EXPECTED=(ingest-kafka-to-fluss jobA-cdc-dimensions jobB1-bet-velocity jobC2-loss-streak
+              jobD-geo-mismatches risk-score-log-postgres jobE-avg-stake-7d risk-scoring-kafka-v2)
+  else
+    $PY bin/submit_sql.py run 02_fluss_feature_store.sql 04_cdc_dimensions.sql \
+      05_feature_calculations.sql 06_risk_scoring_inference.sql
+    EXPECTED=(jobA-cdc-dimensions jobB1-bet-velocity jobC2-loss-streak jobD-geo-mismatches
+              risk-scoring-kafka risk-score-log-postgres)
+  fi
+  log "Waiting for ${#EXPECTED[@]} jobs to be RUNNING"
+  $PY bin/submit_sql.py wait "${EXPECTED[@]}"
+fi
+
+# ── 12. Done ─────────────────────────────────────────────────────────────────
+tok=$(curl -fs -m 2 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token || true)
+PUB=$(curl -fs -m 2 -H "X-aws-ec2-metadata-token: $tok" http://169.254.169.254/latest/meta-data/public-hostname || true)
+H=${PUB:-$FQDN}
+cat <<EOF
+
+  Real-time feature store is up ($MODE mode).
+
+  Homepage           http://$H:$HOMEPAGE_PORT
+  SQL editor         http://$H:$EDITOR_PORT          (Pipeline Builder: /pipeline)
+  Flink UI           http://$H:$FLINK_REST_PORT
+  Grafana            http://$H:$GRAFANA_PORT
+  Outlier generator  http://$H:$OUTLIERS_PORT
+  Inference API      http://$H:$INFERENCE_PORT       (curl .../features/BOT_001)
+  Cloudera Manager   http://$H:7180     Hue http://$H:8888     SMM http://$H:9991
+
+  Status:  bin/services.sh status · bin/flink-session.sh status · $PY bin/submit_sql.py jobs
+  Logs:    $LOGS
+EOF

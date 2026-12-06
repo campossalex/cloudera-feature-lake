@@ -1,0 +1,20 @@
+apiVersion: 1
+
+# Template: bin/render.sh fills in ${PG_HOST} / ${PG_PORT} (the betting PostgreSQL
+# instance on the node, port 5433 by default).
+datasources:
+  - name: betting_db
+    uid: betting_db          # dashboard.json refers to the datasource by this uid
+    type: postgres
+    access: proxy
+    url: ${PG_HOST}:${PG_PORT}
+    database: betting
+    user: root
+    secureJsonData:
+      password: admin1
+    jsonData:
+      database: betting
+      sslmode: disable
+      postgresVersion: 1400
+      timescaledb: false
+    isDefault: true

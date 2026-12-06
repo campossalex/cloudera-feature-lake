@@ -1,0 +1,16 @@
+# One venv ($FL_HOME/venv, Python 3.11) for every Python process on the node:
+# datagen, outlier generator, inference service, SQL editor, bin/submit_sql.py,
+# bin/training_set.py. Installed by bin/services.sh setup.
+flask==3.1.*
+requests==2.32.*
+kafka-python==2.0.*
+psycopg2-binary==2.9.*
+faker
+# Fluss Python client: must match the Fluss server deployed by cloudera-ce-aws (1.0.0)
+pyfluss==1.0.0
+onnxruntime
+scikit-learn
+skl2onnx
+numpy
+# Optional Iceberg REST read path (bin/training_set.py)
+pyiceberg[pyarrow]==0.9.*
