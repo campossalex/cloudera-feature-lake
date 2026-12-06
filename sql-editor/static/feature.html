@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/sql/sql.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/runmode/runmode.min.js"></script>
+<script>
+  // Before the stylesheets, so a saved theme applies on first paint (same key as the editor).
+  try { const t = localStorage.getItem("sqlEditor.theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
+</script>
+<link rel="stylesheet" href="/static/common.css">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/diagram.css">
+<script src="/static/common.js"></script>
+<script src="/static/app.js"></script>
+<script src="/static/diagram.js"></script>
+<title>Feature · Feature Lake</title>
+<style>
+  .wrap { max-width: 1500px; }
+  #diagram { height: min(440px, 52vh); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .split { display: grid; grid-template-columns: minmax(380px, 1fr) minmax(380px, 1fr); gap: 18px; align-items: start; }
+  @media (max-width: 1000px) { .split { grid-template-columns: 1fr; } }
+  .side { position: sticky; top: 12px; }
+  .side pre.code { max-height: 58vh; }
+  fieldset { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px 14px; margin: 0 0 14px; background: var(--panel); }
+  legend { font-weight: 650; font-size: 13px; padding: 0 6px; }
+  .hint { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
+  .warnline { font-size: 12.5px; color: var(--warn); margin-top: 6px; }
+  .tpl { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .tpl button { flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 12px; text-align: left; white-space: normal; }
+  .tpl button b { font-size: 13.5px; }
+  .tpl button span { font-size: 12px; color: var(--muted); }
+  .tpl button.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  #outputs td:last-child, #joins td:last-child { width: 30px; }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 14px 0; }
+  .bar .spacer { flex: 1; }
+  #result { margin-top: 10px; }
+  .statusline { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-size: 13px; }
+  .CodeMirror { min-height: 260px; }
+</style>
+</head>
+<body>
+<main><div class="wrap">
+  <div class="head">
+    <div>
+      <h1 id="title">…</h1>
+      <div class="statusline" id="statusline"></div>
+    </div>
+    <div class="row" id="topActs"></div>
+  </div>
+  <div id="diagram"></div>
+
+  <div class="tabs" role="tablist" id="tabs">
+    <button class="on" data-tab="def" type="button">Definition</button>
+    <button data-tab="deps" type="button">Deployments</button>
+  </div>
+
+  <section data-pane="def">
+    <div class="split">
+      <div>
+        <fieldset>
+          <legend>Feature</legend>
+          <div class="grid2">
+            <label class="f"><span>Name</span><input id="fName" pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="bets_last_10min"><small>The Flink job is fl-&lt;store&gt;-&lt;name&gt;.</small></label>
+            <label class="f"><span>last_updated_at</span>
+              <select id="fLu"><option value="event">event time</option><option value="processing">processing time</option><option value="none">not written</option></select>
+              <small>Written with every update.</small></label>
+          </div>
+          <label class="f" style="margin-top:10px"><span>Description</span><input id="fDesc" placeholder="What does it measure, what threshold matters?"></label>
+          <div style="margin-top:12px" class="seg" role="group" aria-label="Authoring mode">
+            <button type="button" data-mode="wizard" class="on">Wizard</button><button type="button" data-mode="sql">Expert (SQL)</button>
+          </div>
+        </fieldset>
+
+        <div id="wizard">
+          <fieldset>
+            <legend>Template</legend>
+            <div class="tpl">
+              <button type="button" data-tpl="latest"><b>Latest value / dimension</b><span>Map source columns to store columns; every event or CDC change upserts the key's row. Joins allowed.</span></button>
+              <button type="button" data-tpl="window_agg"><b>Windowed aggregate</b><span>COUNT, SUM, AVG, MIN, MAX or COUNT DISTINCT over a sliding window, per key. Optional reset and lake bootstrap.</span></button>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Source</legend>
+            <div class="grid2">
+              <label class="f"><span>Source</span><select id="wSource"></select></label>
+              <label class="f" id="aliasBox"><span>Alias</span><input id="wAlias" value="s" pattern="[A-Za-z_][A-Za-z0-9_]*"></label>
+            </div>
+            <div id="srcInfo" class="hint"></div>
+            <div id="latestKey">
+              <label class="f" style="margin-top:10px"><span>Key expression</span><input id="wKey" class="mono" placeholder="s.customer_id"><small>Becomes the store's key column.</small></label>
+              <h3>Joins <span class="muted small">(optional; e.g. a CDC table with another)</span></h3>
+              <table class="t" id="joins"><thead><tr><th>Source</th><th>Alias</th><th>ON</th><th>Type</th><th></th></tr></thead><tbody></tbody></table>
+              <button type="button" class="small" id="addJoin" style="margin-top:6px">+ Join</button>
+            </div>
+            <label class="f" style="margin-top:10px"><span>Filter (WHERE)</span><input id="wFilter" class="mono" placeholder="outcome = 'loss'"></label>
+          </fieldset>
+          <fieldset id="latestOut">
+            <legend>Columns written</legend>
+            <table class="t" id="outputs"><thead><tr><th>Store column</th><th>Type</th><th>Role</th><th>Expression</th><th></th></tr></thead><tbody></tbody></table>
+            <button type="button" class="small" id="addOut" style="margin-top:6px">+ Column</button>
+          </fieldset>
+          <fieldset id="aggBox">
+            <legend>Aggregate</legend>
+            <div class="grid2">
+              <label class="f"><span>Function</span><select id="aFn"></select></label>
+              <label class="f"><span>Of column</span><select id="aArg"></select></label>
+              <label class="f"><span>Window</span><span class="row" style="gap:6px;flex-wrap:nowrap"><input id="aSize" type="number" min="1" value="10" style="width:80px"><select id="aUnit"></select></span></label>
+              <label class="f"><span>Time</span><select id="aTime"><option value="processing">processing time</option><option value="event">event time (watermark)</option></select></label>
+              <label class="f"><span>Output column</span><input id="aOut" pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="bets_last_10min"></label>
+              <label class="f"><span>Output type</span><select id="aType"></select></label>
+            </div>
+            <label class="chk" style="margin-top:12px"><input type="checkbox" id="aHist"> Bootstrap from history (read the source from its start, through the Iceberg tier: union read)</label>
+            <div id="histWarn" class="warnline"></div>
+            <label class="chk" style="margin-top:10px"><input type="checkbox" id="rOn"> Reset when the key goes quiet</label>
+            <p class="hint">An OVER window only fires on a new event, so a key that stops sending keeps its last value. The reset writes a default once no event arrived for a whole window (a HOP window, in the same job).</p>
+            <div class="grid2" id="resetBox" style="margin-top:8px">
+              <label class="f"><span>Reset to</span><input id="rVal" value="0" class="mono"></label>
+              <label class="f"><span>Check every</span><span class="row" style="gap:6px;flex-wrap:nowrap"><input id="rSlide" type="number" min="1" value="10" style="width:80px"><select id="rSlideU"></select></span></label>
+              <label class="f"><span>Over the last</span><span class="row" style="gap:6px;flex-wrap:nowrap"><input id="rSize" type="number" min="1" value="20" style="width:80px"><select id="rSizeU"></select></span></label>
+            </div>
+          </fieldset>
+        </div>
+
+        <div id="expert" hidden>
+          <fieldset>
+            <legend>SQL</legend>
+            <p class="hint" style="margin:0 0 8px">A <code>SELECT</code> that returns the key, then the output columns below in order, then <code>last_updated_at</code> (unless not written).
+              The app wraps it in the INSERT and declares the sources it reads: <code>&lt;source&gt;_live</code> (with <code>proc_time</code>) and, for Fluss tables, <code>&lt;source&gt;_history</code>.
+              Or write a full script with your own <code>INSERT INTO ${STORE}</code>.</p>
+            <textarea id="sql"></textarea>
+            <label class="f" style="margin-top:10px"><span>Sources read</span><select id="xSources" multiple size="4"></select><small>Cmd/Ctrl-click for several.</small></label>
+          </fieldset>
+          <fieldset>
+            <legend>Output columns</legend>
+            <table class="t" id="xOutputs"><thead><tr><th>Store column</th><th>Type</th><th>Role</th><th></th></tr></thead><tbody></tbody></table>
+            <button type="button" class="small" id="addXOut" style="margin-top:6px">+ Column</button>
+          </fieldset>
+        </div>
+
+        <div class="bar">
+          <button type="button" id="btnValidate" title="Plan the job (EXPLAIN): checks SQL, sources and types without running it">Validate</button>
+          <button type="button" id="btnPreview" title="Run the query for up to 20 s and show the first rows">Preview rows</button>
+          <span class="spacer"></span>
+          <button type="button" id="btnSave">Save</button>
+          <button type="button" id="btnSaveDeploy" class="primary">Save &amp; deploy</button>
+        </div>
+        <div id="result"></div>
+      </div>
+      <div class="side">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
+          <h3 style="margin:0">Generated Flink SQL</h3>
+          <span><button type="button" class="small" id="copySql">Copy</button> <button type="button" class="small" id="editorSql">Open in SQL editor</button></span>
+        </div>
+        <div id="genErr" class="banner warn" hidden></div>
+        <pre class="code cm-s-default" id="gen"></pre>
+      </div>
+    </div>
+  </section>
+  <section data-pane="deps" hidden></section>
+</div></main>
+<script>
+const parts = location.pathname.split("/");
+const STORE = decodeURIComponent(parts[2]);
+let NAME = decodeURIComponent(parts[4]);
+const IS_NEW = NAME === "new";
+appHeader("stores", [["Feature stores", "/stores"], [STORE, `/stores/${enc(STORE)}`], IS_NEW ? "New feature" : NAME]);
+const base = `/api/fl/stores/${enc(STORE)}`;
+const TYPES = ["BIGINT", "INT", "DOUBLE", "DECIMAL(14,2)", "STRING", "BOOLEAN", "DATE", "TIMESTAMP(3)"];
+let cfg = {}, storeDef, sources = {}, feat = null, mode = "wizard", tpl = "window_agg", dirty = false;
+
+const fill = (sel, values, cur) => { sel.replaceChildren(...values.map(v => Array.isArray(v) ? h("option", { value: v[0] }, v[1]) : h("option", { value: v }, v))); if (cur !== undefined) sel.value = cur; };
+const cm = CodeMirror.fromTextArea($("sql"), { mode: "text/x-flinksql", lineNumbers: true, indentUnit: 2, lineWrapping: false });
+
+// ── the diagram: the saved feature, live; replaced by the draft while editing ──
+const diagram = new FLDiagram($("diagram"), {
+  graphUrl: IS_NEW ? null : `/api/fl/graph/feature/${enc(STORE)}/${enc(NAME)}`,
+  statusUrl: IS_NEW ? null : `/api/fl/graph/feature/${enc(STORE)}/${enc(NAME)}/status`,
+  focusFeature: IS_NEW ? "draft" : NAME,
+  emptyText: "Pick a source: the diagram follows the definition as you build it.",
+  onChange: () => loadFeature(),
+});
+
+// ── reading and writing the form ──
+function outRow(tbody, o = {}, withExpr) {
+  const tr = h("tr",
+    h("td", h("input.mono", { value: o.name || "", placeholder: "column", "aria-label": "Column name" })),
+    h("td", h("select", { "aria-label": "Type" }, TYPES.concat(TYPES.includes(o.type) || !o.type ? [] : [o.type]).map(t => h("option", { selected: t === (o.type || "STRING") }, t)))),
+    h("td", h("select", { "aria-label": "Role" }, ["feature", "dimension"].map(r => h("option", { selected: r === (o.role || (withExpr ? "dimension" : "feature")) }, r)))),
+    withExpr ? h("td", h("input.mono", { value: o.expr || "", placeholder: "s.column", "aria-label": "Expression" })) : null,
+    h("td", h("button.small", { type: "button", title: "Remove", onclick: () => { tr.remove(); changed(); } }, "✕")));
+  tbody.append(tr);
+}
+function joinRow(j = {}) {
+  const tr = h("tr",
+    h("td", h("select", { "aria-label": "Join source" }, Object.keys(sources).map(s => h("option", { selected: s === j.source }, s)))),
+    h("td", h("input.mono", { value: j.alias || "j", style: { width: "60px" }, "aria-label": "Alias" })),
+    h("td", h("input.mono", { value: j.on || "", placeholder: "s.id = j.id", "aria-label": "Join condition" })),
+    h("td", h("select", { "aria-label": "Join type" }, ["inner", "left"].map(t => h("option", { selected: t === j.type }, t)))),
+    h("td", h("button.small", { type: "button", title: "Remove", onclick: () => { tr.remove(); changed(); } }, "✕")));
+  $("joins").tBodies[0].append(tr);
+}
+const val = el => el.value.trim();
+const readOuts = (tb, withExpr) => [...tb.rows].map(r => {
+  const i = r.querySelectorAll("input, select");
+  return withExpr ? { name: val(i[0]), type: i[1].value, role: i[2].value, expr: val(i[3]) } : { name: val(i[0]), type: i[1].value, role: i[2].value };
+}).filter(o => o.name);
+const unitPair = (n, u) => ({ size: +$(n).value || 1, unit: $(u).value });
+
+function readForm() {
+  const f = { store: STORE, name: val($("fName")) || (IS_NEW ? "draft" : NAME), description: val($("fDesc")), mode, last_updated: $("fLu").value };
+  if (mode === "sql") {
+    f.sql = cm.getValue();
+    f.sources = [...$("xSources").selectedOptions].map(o => o.value);
+    f.outputs = readOuts($("xOutputs").tBodies[0], false);
+    return f;
+  }
+  const spec = { template: tpl, source: $("wSource").value };
+  if ($("wFilter").value.trim()) spec.filter = val($("wFilter"));
+  if (tpl === "latest") {
+    spec.alias = val($("wAlias")) || "s";
+    spec.key = val($("wKey")) || `${spec.alias}.${storeDef.key_column}`;
+    spec.joins = [...$("joins").tBodies[0].rows].map(r => { const i = r.querySelectorAll("input, select");
+      return { source: i[0].value, alias: val(i[1]), on: val(i[2]), type: i[3].value }; }).filter(j => j.on);
+    const outs = readOuts($("outputs").tBodies[0], true);
+    spec.columns = Object.fromEntries(outs.map(o => [o.name, o.expr]));
+    f.outputs = outs.map(({ expr, ...o }) => o);
+  } else {
+    spec.function = $("aFn").value;
+    spec.argument = $("aArg").value;
+    spec.window = unitPair("aSize", "aUnit");
+    spec.time = $("aTime").value;
+    if ($("aHist").checked) spec.history = true;
+    spec.reset = $("rOn").checked ? { enabled: true, value: val($("rVal")) || "0", slide: unitPair("rSlide", "rSlideU"), size: unitPair("rSize", "rSizeU") } : { enabled: false };
+    f.outputs = val($("aOut")) ? [{ name: val($("aOut")), type: $("aType").value, role: "feature" }] : [];
+  }
+  f.spec = spec;
+  return f;
+}
+
+function writeForm(f) {
+  $("fName").value = f.name === "draft" ? "" : f.name || "";
+  $("fName").disabled = !IS_NEW;
+  $("fDesc").value = f.description || "";
+  $("fLu").value = f.last_updated || "event";
+  setMode(f.mode || "wizard", false);
+  if (f.mode === "sql") {
+    cm.setValue(f.sql || "");
+    [...$("xSources").options].forEach(o => o.selected = (f.sources || []).includes(o.value));
+    $("xOutputs").tBodies[0].replaceChildren(); (f.outputs || []).forEach(o => outRow($("xOutputs").tBodies[0], o, false));
+    return;
+  }
+  const s = f.spec || {};
+  setTpl(s.template || "window_agg", false);
+  $("wSource").value = s.source || $("wSource").value;
+  $("wFilter").value = s.filter || "";
+  if (s.template === "latest") {
+    $("wAlias").value = s.alias || "s"; $("wKey").value = s.key || "";
+    $("joins").tBodies[0].replaceChildren(); (s.joins || []).forEach(joinRow);
+    $("outputs").tBodies[0].replaceChildren();
+    (f.outputs || []).forEach(o => outRow($("outputs").tBodies[0], { ...o, expr: (s.columns || {})[o.name] }, true));
+  } else {
+    sourceChanged(false);
+    $("aFn").value = s.function || "COUNT"; argOptions(); $("aArg").value = s.argument || "*";
+    $("aSize").value = s.window?.size ?? 10; $("aUnit").value = s.window?.unit || "MINUTE";
+    $("aTime").value = s.time || "processing";
+    $("aHist").checked = !!s.history;
+    const r = s.reset || {};
+    $("rOn").checked = !!r.enabled; $("rVal").value = r.value ?? "0"; resetVisibility();
+    $("rSlide").value = r.slide?.size ?? 10; $("rSlideU").value = r.slide?.unit || "SECOND";
+    $("rSize").value = r.size?.size ?? 20; $("rSizeU").value = r.size?.unit || "MINUTE";
+    const o = (f.outputs || [])[0] || {};
+    $("aOut").value = o.name || ""; $("aType").value = o.type || "BIGINT";
+  }
+  sourceChanged(false);
+}
+
+function resetVisibility() { $("resetBox").style.display = $("rOn").checked ? "" : "none"; }
+function setMode(m, notify = true) {
+  if (m === "sql" && mode === "wizard" && notify && !cm.getValue().trim()) {
+    // Start the SQL from what the wizard generates (its SELECT), so expert mode is a step up.
+    const sel = lastSelect(); if (sel) cm.setValue(sel);
+    const outs = readForm().outputs || [];
+    $("xOutputs").tBodies[0].replaceChildren(); outs.forEach(o => outRow($("xOutputs").tBodies[0], o, false));
+    const src = $("wSource").value; [...$("xSources").options].forEach(o => o.selected = o.value === src);
+  }
+  mode = m;
+  document.querySelectorAll("[data-mode]").forEach(b => b.classList.toggle("on", b.dataset.mode === m));
+  $("wizard").hidden = m !== "wizard"; $("expert").hidden = m !== "sql";
+  if (m === "sql") setTimeout(() => cm.refresh(), 0);
+  if (notify) changed();
+}
+function setTpl(t, notify = true) {
+  tpl = t;
+  document.querySelectorAll("[data-tpl]").forEach(b => b.classList.toggle("on", b.dataset.tpl === t));
+  $("latestKey").hidden = t !== "latest"; $("latestOut").hidden = t !== "latest"; $("aliasBox").hidden = t !== "latest";
+  $("aggBox").hidden = t !== "window_agg";
+  if (t === "latest" && !$("outputs").tBodies[0].rows.length) outRow($("outputs").tBodies[0], {}, true);
+  if (notify) changed();
+}
+
+function sourceChanged(notify = true) {
+  const s = sources[$("wSource").value];
+  if (!s) { $("srcInfo").textContent = ""; return; }
+  const cols = (s.columns || []).map(c => c.name);
+  const hasKey = cols.includes(storeDef.key_column);
+  const tiered = s.materialize?.tiering, fl = s.kind === "fluss" || s.materialize;
+  $("srcInfo").replaceChildren(kindTag(s.kind), " ", s.relation, " · ", `${cols.length} columns`,
+    s.watermark?.column ? ` · event time ${s.watermark.column}` : " · no event-time column",
+    tpl === "window_agg" && !hasKey ? h("div.warnline", `The aggregate is keyed by ${storeDef.key_column}: this source has no such column.`) : null);
+  argOptions();
+  $("aHist").disabled = !fl;
+  $("histWarn").textContent = !fl ? "Needs a source materialized into Fluss (or a Fluss table): the history lives there and in its Iceberg tier."
+    : $("aHist").checked && !tiered && s.kind !== "fluss" ? "This source is not tiered: history goes back only as far as the Fluss retention." : "";
+  if (notify) changed();
+}
+function argOptions() {
+  const s = sources[$("wSource").value], cur = $("aArg").value;
+  const cols = (s?.columns || []).map(c => c.name);
+  fill($("aArg"), ($("aFn").value === "COUNT" ? ["*"] : []).concat(cols), cols.includes(cur) || cur === "*" ? cur : undefined);
+  if ($("aFn").value === "COUNT" && !cur) $("aArg").value = "*";
+}
+function suggestType() {
+  const fn = $("aFn").value;
+  if (fn === "COUNT" || fn === "COUNT_DISTINCT") $("aType").value = "BIGINT";
+  else if (fn === "AVG") $("aType").value = "DOUBLE";
+  else { const c = (sources[$("wSource").value]?.columns || []).find(c => c.name === $("aArg").value); if (c && TYPES.includes(c.type)) $("aType").value = c.type; else if (c) { $("aType").append(h("option", c.type)); $("aType").value = c.type; } }
+}
+function suggestOutName() {
+  if ($("aOut").dataset.touched) return;
+  const fn = $("aFn").value.toLowerCase().replace("count_distinct", "distinct"), arg = $("aArg").value;
+  const w = `${$("aSize").value}${{ SECOND: "s", MINUTE: "min", HOUR: "h", DAY: "d" }[$("aUnit").value]}`;
+  $("aOut").value = (arg === "*" ? `${$("wSource").value}_${fn}` : `${fn}_${arg}`) + "_" + w;
+}
+
+// ── live generation: SQL and the draft diagram ──
+let genTimer, genSeq = 0, lastScript = "";
+function changed() {
+  dirty = true;
+  clearTimeout(genTimer);
+  genTimer = setTimeout(generate, 350);
+}
+function lastSelect() {
+  const m = lastScript.match(/INSERT INTO[^\n]*\n(?:\([^)]*\)\n)?([\s\S]*?);\s*$/i);
+  return m ? m[1].trim() : "";
+}
+async function generate() {
+  const seq = ++genSeq, f = readForm();
+  try {
+    const g = await POST(`/api/fl/graph/draft/${enc(STORE)}`, f);
+    if (seq === genSeq) { diagram.opts.focusFeature = f.name; diagram.setGraph(g); }
+  } catch {}
+  try {
+    const r = await POST(`${base}/sql`, f);
+    if (seq !== genSeq) return;
+    lastScript = r.script; $("genErr").hidden = true;
+    $("gen").replaceChildren(); CodeMirror.runMode(r.script, "text/x-flinksql", $("gen"));
+  } catch (e) {
+    if (seq !== genSeq) return;
+    $("genErr").hidden = false; $("genErr").textContent = e.message;
+  }
+}
+
+// ── actions ──
+function show(el) { $("result").replaceChildren(el); }
+$("btnValidate").onclick = e => act(e.target, async () => {
+  show(h("div.muted.small", "Planning the job (EXPLAIN)…"));
+  try { const r = await POST(`${base}/validate`, readForm()); show(h("div", h("div.banner.ok", "Valid: Flink planned the job."), h("details", h("summary.small", "Execution plan"), h("pre.code", r.plan)))); }
+  catch (err) { show(h("div.banner.err", h("b", "Not valid. "), h("span.error", err.message))); }
+});
+$("btnPreview").onclick = e => act(e.target, async () => {
+  show(h("div.muted.small", "Running the query for up to 20 s…"));
+  try { const r = await POST(`${base}/preview`, { ...readForm(), limit: 20, seconds: 20 }); show(h("div", h("div.small.muted", `${r.rows.length} rows (the latest change per row)`), rowsTable(r.columns, r.rows))); }
+  catch (err) { show(h("div.banner.err", h("span.error", err.message))); }
+});
+async function save(deploy) {
+  const f = readForm();
+  if (IS_NEW && !val($("fName"))) throw new Error("Give the feature a name");
+  const r = IS_NEW ? await POST(`${base}/features`, { ...f, deploy }) : await PUT(`${base}/features/${enc(NAME)}`, f);
+  if (!IS_NEW && deploy) await POST(`${base}/features/${enc(NAME)}/deploy`, { restart: feat?.status?.state === "RUNNING" });
+  dirty = false;
+  const added = Object.values(r.added_columns || {}).flat?.() || r.added_columns || [];
+  toast(`Saved${deploy ? " and deployed" : ""}${added.length ? ` · new store columns: ${added.join(", ")}` : ""}`);
+  if (IS_NEW) location.href = `/stores/${enc(STORE)}/features/${enc(r.name)}`;
+  else { await loadFeature(); diagram.load(); }
+}
+$("btnSave").onclick = e => act(e.target, () => save(false)).catch(() => {});
+$("btnSaveDeploy").onclick = e => act(e.target, () => save(true)).catch(() => {});
+$("copySql").onclick = e => copyText(lastScript, e.target);
+$("editorSql").onclick = () => openInEditor(lastScript);
+
+document.querySelectorAll("[data-mode]").forEach(b => b.onclick = () => setMode(b.dataset.mode));
+document.querySelectorAll("[data-tpl]").forEach(b => b.onclick = () => { setTpl(b.dataset.tpl); sourceChanged(); });
+document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("#tabs button").forEach(x => x.classList.toggle("on", x === b));
+  document.querySelectorAll("[data-pane]").forEach(p => p.hidden = p.dataset.pane !== b.dataset.tab);
+});
+$("wSource").onchange = () => { sourceChanged(); suggestOutName(); };
+$("aFn").onchange = () => { argOptions(); suggestType(); suggestOutName(); changed(); };
+$("aArg").onchange = () => { suggestType(); suggestOutName(); changed(); };
+["aSize", "aUnit"].forEach(id => $(id).addEventListener("change", suggestOutName));
+$("aOut").addEventListener("input", () => $("aOut").dataset.touched = "1");
+$("aHist").onchange = () => { if ($("aHist").checked) { $("aTime").value = "event"; if ($("rOn").checked) { $("rVal").value = "NULL"; $("rSlide").value = 1; $("rSlideU").value = "HOUR"; } } sourceChanged(); };
+$("rOn").addEventListener("change", resetVisibility);
+$("addOut").onclick = () => { outRow($("outputs").tBodies[0], {}, true); };
+$("addXOut").onclick = () => { outRow($("xOutputs").tBodies[0], {}, false); };
+$("addJoin").onclick = () => { joinRow(); };
+document.querySelector("[data-pane=def] .split > div").addEventListener("input", changed);
+document.querySelector("[data-pane=def] .split > div").addEventListener("change", changed);
+cm.on("change", changed);
+window.addEventListener("beforeunload", e => { if (dirty && !IS_NEW) { e.preventDefault(); e.returnValue = ""; } });
+
+// ── loading ──
+function renderTop() {
+  if (IS_NEW) {
+    $("title").textContent = "New feature";
+    $("statusline").replaceChildren(h("span.muted", `in ${STORE} (${storeDef.table}, key ${storeDef.key_column})`));
+    $("topActs").replaceChildren();
+    $("tabs").hidden = true;
+    return;
+  }
+  const running = feat.status.state === "RUNNING", url = `${base}/features/${enc(NAME)}`;
+  $("title").replaceChildren(feat.name, h("span.tag", feat.mode === "sql" ? "SQL" : "wizard"), feat.description ? infoTip(feat.description) : null);
+  $("statusline").replaceChildren(stateBadge(feat.status.state), h("span.muted.mono", feat.job_name), h("span.muted", `v${feat.version} · ${feat.template_label}`),
+    feat.status.deployment?.error ? h("span.error", feat.status.deployment.error.slice(0, 240)) : null);
+  $("topActs").replaceChildren(
+    h("button" + (running ? "" : ".primary"), { type: "button", onclick: e => act(e.target, () => POST(url + "/deploy", { restart: running }), running ? "Redeployed (from a savepoint when compatible)" : "Deployed").then(() => { loadFeature(); diagram.refreshStatus(); }) }, running ? "Redeploy" : "Deploy"),
+    running ? h("button.danger", { type: "button", onclick: e => act(e.target, () => POST(url + "/stop", { savepoint: true }), "Stopped with a savepoint").then(() => { loadFeature(); diagram.refreshStatus(); }) }, "Stop") : null,
+    h("button.danger", { type: "button", onclick: async e => {
+      if (!confirm(`Delete ${NAME}? Its job is stopped; its columns stay in the table (Fluss cannot drop columns), marked deprecated.`)) return;
+      await act(e.target, () => DEL(url)); location.href = `/stores/${enc(STORE)}`;
+    } }, "Delete"));
+  const deps = feat.deployments || [];
+  document.querySelector("[data-pane=deps]").replaceChildren(deps.length ? h("table.t", h("thead", h("tr", h("th", "#"), h("th", "Version"), h("th", "State"), h("th", "Flink job"), h("th", "Started"), h("th", "Savepoint / checkpoint"), h("th", "Error"))),
+    h("tbody", deps.map(d => h("tr", h("td", d.id), h("td", d.version), h("td", stateBadge(d.state)), h("td.mono.small", d.job_id || ""), h("td.small", fmtTime(d.started_at)),
+      h("td.mono.small", { style: { wordBreak: "break-all" } }, d.savepoint || d.checkpoint || ""), h("td.error", (d.error || "").slice(0, 300))))))
+    : h("div.empty", "Never deployed."));
+}
+async function loadFeature() {
+  feat = await GET(`${base}/features/${enc(NAME)}`);
+  renderTop();
+}
+
+(async () => {
+  try {
+    [cfg, storeDef] = await Promise.all([FLDiagram.config(), GET(base)]);
+    const all = (await GET("/api/fl/sources")).sources;
+    sources = Object.fromEntries(all.map(s => [s.name, s]));
+  } catch (e) { $("title").textContent = "Error"; $("statusline").replaceChildren(h("span.error", e.message)); return; }
+  fill($("aFn"), cfg.functions || ["COUNT", "SUM", "AVG", "MIN", "MAX", "COUNT_DISTINCT"], "COUNT");
+  for (const id of ["aUnit", "rSlideU", "rSizeU"]) fill($(id), cfg.units || ["SECOND", "MINUTE", "HOUR", "DAY"]);
+  $("aUnit").value = "MINUTE"; $("rSlideU").value = "SECOND"; $("rSizeU").value = "MINUTE";
+  fill($("aType"), TYPES, "BIGINT");
+  fill($("wSource"), Object.values(sources).map(s => [s.name, `${s.name} (${kindLabel(s.kind)})`]));
+  fill($("xSources"), Object.keys(sources));
+  if (!Object.keys(sources).length) $("srcInfo").replaceChildren(h("span.error", "No source registered yet: "), h("a", { href: "/sources" }, "register one first"), ".");
+  if (IS_NEW) {
+    renderTop();
+    $("wKey").placeholder = `s.${storeDef.key_column}`;
+    setTpl("window_agg", false); sourceChanged(false); argOptions(); suggestOutName(); resetVisibility();
+    generate(); dirty = false;
+  } else {
+    try { await loadFeature(); } catch (e) { $("title").textContent = NAME; $("statusline").replaceChildren(h("span.error", e.message)); return; }
+    writeForm(feat);
+    diagram.load();
+    if (feat.script) { lastScript = feat.script; CodeMirror.runMode(feat.script, "text/x-flinksql", $("gen")); }
+    dirty = false;
+    setInterval(() => { if (!document.hidden) loadFeature().catch(() => {}); }, 10000);
+  }
+})();
+</script>
+</body>
+</html>

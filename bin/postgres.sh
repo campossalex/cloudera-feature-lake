@@ -109,7 +109,13 @@ EOF
   for f in pg_betting_ddl.sql pg_betting_sink_ddl.sql pg_cdc_setup.sql; do
     psql_su betting -f - < "$SQL_DIR/$f" >/dev/null
   done
-  ok "betting database ready (tables, cdc_user, publication betting_pub, 2 replication slots)"
+  ok "betting database ready (tables, cdc_user, publication betting_pub)"
+  # The feature-store app's registry (sources, stores, features, deployments). Its tables
+  # are created by the app itself (sql-editor/featurelake/registry.py).
+  if [ -z "$(psql_su postgres -tAc "SELECT 1 FROM pg_database WHERE datname = 'featurelake'")" ]; then
+    psql_su postgres -c "CREATE DATABASE featurelake OWNER root" >/dev/null
+  fi
+  ok "featurelake registry database ready"
 }
 
 case "${1:-}" in

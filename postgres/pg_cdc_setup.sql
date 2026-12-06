@@ -1,7 +1,6 @@
 -- CDC prerequisites for PostgreSQL Flink connector.
 -- Run by bin/postgres.sh after the schema DDL, connected to `betting`. Idempotent.
--- Creates the replication slot, publication, and CDC user used by
--- 01_sources_and_catalogs.sql (postgres-cdc connector).
+-- Creates the publication and the CDC user the postgres-cdc sources use.
 
 -- Replication user
 DO $$
@@ -24,17 +23,8 @@ BEGIN
   END IF;
 END $$;
 
--- Logical replication slots — ONE PER CDC SOURCE TABLE.
--- PostgreSQL permits a single active connection per slot, so sharing a slot between
--- players_cdc and player_wallets_cdc makes whichever starts second fail with:
---   PSQLException: ERROR: replication slot "..." is active for PID <n>
--- Because both sources feed the same job (Job A), that kills the job outright.
-SELECT pg_create_logical_replication_slot('flink_cdc_players_slot', 'pgoutput')
-WHERE NOT EXISTS (
-  SELECT FROM pg_replication_slots WHERE slot_name = 'flink_cdc_players_slot'
-);
-
-SELECT pg_create_logical_replication_slot('flink_cdc_wallets_slot', 'pgoutput')
-WHERE NOT EXISTS (
-  SELECT FROM pg_replication_slots WHERE slot_name = 'flink_cdc_wallets_slot'
-);
+-- No replication slots here: each Flink CDC job creates its own (the postgres-cdc
+-- connector does it on first start). The feature-store app names them per job and source
+-- (fl_<source>_<job>_<hash>), since PostgreSQL allows one reader per slot. A slot whose
+-- job is deleted keeps WAL: drop it with
+--   SELECT pg_drop_replication_slot('<name>');   (see SELECT * FROM pg_replication_slots)

@@ -343,30 +343,31 @@
 
   <div class="start">
     <div>
-      <strong>Start here: the Pipeline Builder</strong>
-      <span>The architecture as buttons — create each table, deploy each job, watch the boxes go live. Or write the SQL yourself in the editor; both share one session that survives a reload.</span>
+      <strong>Start here: the feature store app</strong>
+      <span>Register sources, define feature stores and build features with a wizard or in SQL. The app deploys one Flink job per feature and draws each one as a live, clickable diagram. The betting demo was imported from <code>seed/betting.json</code>.</span>
     </div>
-    <a class="btn" data-port="8094" data-path="/pipeline" href="#">Interactive pipeline →</a>
-    <a class="btn" data-port="8094" data-path="/" href="#">Open the SQL editor →</a>
+    <a class="btn" data-port="8094" data-path="/stores" href="#">Feature stores →</a>
+    <a class="btn" data-port="8094" data-path="/pipeline" href="#">Live diagram →</a>
+    <a class="btn" data-port="8094" data-path="/" href="#">SQL editor →</a>
   </div>
 
   <section>
     <h3>The steps</h3>
     <ol class="labs">
       <li><b>Declare the sources</b>
-          <span>The <code>fluss</code> catalog, two <code>postgres-cdc</code> tables and the Kafka topics. <code>flink_sql/01_sources_and_catalogs.sql</code></span></li>
+          <span>The Kafka topics and two <code>postgres-cdc</code> tables, registered in the app's inventory (<code>/sources</code>). The hand-written SQL these steps started from stays in <code>flink_sql/01</code> to <code>08</code>, for reference and the SQL editor's examples.</span></li>
       <li><b>Create the Fluss tables</b>
-          <span>The online feature store, a Fluss primary-key table. <code>flink_sql/02_fluss_feature_store.sql</code></span></li>
+          <span>The online feature store <code>player_feature_store</code>, a Fluss primary-key table keyed by <code>player_id</code>, created by the app.</span></li>
       <li><b>Ingest and tier</b>
-          <span>Complete mode: three tiered Fluss log tables and one job copying the topics into them; the <code>fluss-tiering-service</code> YARN app (started by cloudera-ce-aws) copies Fluss to Iceberg. Simple mode skips this step. <code>flink_sql/03_ingest_to_fluss.sql</code></span></li>
+          <span>Complete mode: each topic is materialized into a tiered Fluss log table by its own ingest job; the <code>fluss-tiering-service</code> YARN app (started by cloudera-ce-aws) copies Fluss to Iceberg. Simple mode skips this step.</span></li>
       <li><b>Fill the feature store</b>
-          <span>Job A streams the dimensions from PostgreSQL; B1 (bet velocity), C2 (loss streak) and D (geo mismatches) compute per-event and pattern features from the Fluss logs, each into its own columns. <code>flink_sql/04_cdc_dimensions.sql</code>, <code>flink_sql/05_feature_calculations.sql</code></span></li>
+          <span>One job per feature, each writing its own columns: <code>player_dimensions</code> (CDC, wizard), <code>bets_last_10min</code> and <code>geo_mismatches_15min</code> (windowed aggregates, wizard), <code>current_loss_streak</code> (MATCH_RECOGNIZE, SQL). The lookup API serves the result on :9052.</span></li>
       <li><b>Score every bet</b>
           <span>A lookup join <code>FOR SYSTEM_TIME AS OF proc_time</code> into Fluss, rules, the <code>risk_scores</code> topic, then the alerts to PostgreSQL. <code>flink_sql/06_risk_scoring_inference.sql</code></span></li>
       <li><b>Fire an outlier and look</b>
           <span>The outlier generator, the inference API, Grafana, and the ad hoc and point-in-time queries. <code>flink_sql/07_analytics_and_monitoring.sql</code></span></li>
       <li><b>Add a feature (complete mode)</b>
-          <span><code>ALTER TABLE</code> adds <code>avg_stake_7d</code> to the live store; one job bootstraps it from the Iceberg history and carries on with live bets. <code>flink_sql/08_add_feature_avg_stake.sql</code></span></li>
+          <span><code>avg_stake_7d</code>: the app adds the column to the live store; its job bootstraps it from the Iceberg history and carries on with live bets. Add your own the same way: New feature, on the store's page.</span></li>
     </ol>
   </section>
 
@@ -374,8 +375,13 @@
     <h3>Build and run</h3>
     <div class="grid">
       <div class="card" data-port="8094">
-        <div class="top"><a data-port="8094" data-path="/pipeline" href="#">Pipeline Builder</a><span class="lab">Steps 1–7</span></div>
-        <p>The architecture diagram as buttons: create each table, deploy each job, watch the boxes go live. Optional guided mode.</p>
+        <div class="top"><a data-port="8094" data-path="/stores" href="#">Feature store app</a><span class="lab">Steps 1–7</span></div>
+        <p>Sources inventory, feature stores, the feature wizard and SQL mode, deploy / stop / redeploy, and a live diagram per feature (<code>/pipeline</code> for all of them).</p>
+        <div class="meta"><span class="status">checking</span><span class="addr"></span></div>
+      </div>
+      <div class="card" data-port="9052">
+        <div class="top"><a data-port="9052" data-path="/v1/stores" href="#">Feature lookup API</a><span class="lab">Step 4</span></div>
+        <p><code>GET /v1/stores/&lt;store&gt;/&lt;key&gt;</code> and batch <code>POST …/lookup</code>: every feature store, served from Fluss by its key.</p>
         <div class="meta"><span class="status">checking</span><span class="addr"></span></div>
       </div>
       <div class="card" data-port="8094">
@@ -453,10 +459,11 @@
           <tr><td>Hive Metastore (Iceberg catalog) · complete mode</td><td>not exposed</td><td><code class="fqdn" data-port="9083" data-scheme="thrift://"></code></td><td>none; warehouse <code>/warehouse/tablespace/external/hive</code>, database <code>betting</code></td></tr>
           <tr><td>Iceberg REST catalog · optional read path</td><td colspan="2"><code id="restUri">only if enabled in HMS (install.sh probes it)</code></td><td>see <code>docs/cdp.md</code></td></tr>
           <tr><td>Impala</td><td>through Hue</td><td><code class="fqdn" data-port="21050"></code></td><td>none (hs2)</td></tr>
-          <tr><td>PostgreSQL (feature store's own, not CM's)</td><td><code class="host" data-port="5433" data-scheme="jdbc:postgresql://" data-suffix="/betting"></code></td><td><code class="fqdn" data-port="5433"></code></td><td><code>root</code> / <code>admin1</code>; db <code>betting</code></td></tr>
+          <tr><td>PostgreSQL (feature store's own, not CM's)</td><td><code class="host" data-port="5433" data-scheme="jdbc:postgresql://" data-suffix="/betting"></code></td><td><code class="fqdn" data-port="5433"></code></td><td><code>root</code> / <code>admin1</code>; db <code>betting</code>, and <code>featurelake</code> (the app's registry)</td></tr>
           <tr><td>Flink SQL Gateway</td><td><code class="host" data-port="8083" data-scheme="http://"></code></td><td><code class="fqdn" data-port="8083" data-scheme="http://"></code></td><td>none</td></tr>
           <tr><td>Flink REST / Web UI</td><td><code class="host" data-port="18081" data-scheme="http://"></code></td><td><code class="fqdn" data-port="18081" data-scheme="http://"></code></td><td>none</td></tr>
           <tr><td>Inference API</td><td><code class="host" data-port="9051" data-scheme="http://"></code></td><td><code class="fqdn" data-port="9051" data-scheme="http://"></code></td><td>none</td></tr>
+          <tr><td>Feature lookup API</td><td><code class="host" data-port="9052" data-scheme="http://"></code></td><td><code class="fqdn" data-port="9052" data-scheme="http://"></code></td><td>none</td></tr>
         </tbody>
       </table>
     </div>

@@ -5,6 +5,7 @@ What `sql-client.sh --init 01_sources_and_catalogs.sql -f <file>` does in the Do
 version, against the YARN session's SQL Gateway instead:
 
     submit_sql.py run 02_fluss_feature_store.sql 03_ingest_to_fluss.sql ...
+    submit_sql.py run --only risk-score-log-postgres 06_risk_scoring_inference.sql
     submit_sql.py cancel risk-scoring-kafka
     submit_sql.py wait jobA-cdc-dimensions jobB1-bet-velocity ...
     submit_sql.py jobs
@@ -12,7 +13,9 @@ version, against the YARN session's SQL Gateway instead:
 
 `run` opens one gateway session, runs 01 (the init file) in it, switches checkpointing on
 (the gateway's own default is off, so interactive SELECTs in the SQL editor stream at once),
-then runs each file statement by statement. A job whose pipeline.name is already running
+then runs each file statement by statement. `--only a,b` submits only the jobs with those
+pipeline.names (DDL still runs; install.sh uses it for the scoring jobs, now that the app
+deploys the features). A job whose pipeline.name is already running
 in the session cluster is skipped, so rerunning install.sh never deploys a job twice.
 
 Settings come from the environment (install.sh exports them from feature-lake.env):
@@ -138,7 +141,10 @@ def first_line(sql):
     return " ".join(sql.split())[:90]
 
 
-def run(files):
+def run(args):
+    only, files = None, list(args)
+    if files[:1] == ["--only"]:
+        only, files = set(files[1].split(",")), files[2:]
     session = gw("POST", "/v1/sessions", {"sessionName": "feature-lake-install"})["sessionHandle"]
     rel = INIT_FILE
     try:
@@ -156,6 +162,8 @@ def run(files):
                 if m:
                     name = m.group(1)
                 if DML.match(stmt):
+                    if only is not None and name not in only:
+                        continue
                     live = running_names()
                     if name in live:
                         print(f"    skip  {name}: already running")

@@ -13,36 +13,75 @@ docker-compose onto the cluster's own services:
 | Event history | Fluss log tables tiered to **Iceberg** tables in the **Hive Metastore** on **HDFS**, readable from Flink, Impala and Hue |
 | Iceberg REST Catalog | optional read path (training sets) when it is enabled in the Hive Metastore |
 | Dimensions | a feature-store **PostgreSQL** on `:5433`, streamed with postgres-cdc (Cloudera Manager's PostgreSQL is not touched) |
-| Apps | SQL editor and Pipeline Builder, data generators, inference API (pyfluss + ONNX), Grafana, homepage: plain processes on the node |
+| Feature store app | sources inventory, feature stores, a feature wizard and SQL mode, one Flink job per feature, live diagrams; registry in PostgreSQL |
+| Lookup API | every feature store served by its key from Fluss (pyfluss), `:9052` |
+| Apps | SQL editor, data generators, inference API (pyfluss + ONNX), Grafana, homepage: plain processes on the node |
 
 The cluster is built by [cloudera-ce-aws](https://github.com/campossalex/cloudera-ce-aws).
 This repo runs separately: once the cluster is up, ssh to the node, clone this repo and run
 `./install.sh`.
 
-## The features
+## The application
 
-Four Flink SQL jobs each write only their own columns of one row per player; Fluss merges the
-partial updates. Every bet is looked up against that row the moment it arrives and scored.
+The SQL editor on `:8094` has grown into a feature-store application. An admin:
+
+- **registers sources** (`/sources`): Kafka topics in JSON (schema inferred from a sample) or
+  Avro (schema from Schema Registry), Fluss tables, and PostgreSQL / MySQL tables through Flink
+  CDC. A Kafka or CDC source can be **materialized** into a Fluss table by one ingest job,
+  optionally **tiered** to Iceberg, so features can replay its history;
+- **defines feature stores** (`/stores`): one Fluss primary-key table each, with a mandatory
+  unique key, optional dimensions, any number of features, and `last_updated_at`, written with
+  every update. Tiering to Iceberg is optional;
+- **builds features** (`/stores/<store>/features/new`), each one Flink job that writes only its
+  own columns (Fluss partial updates), so many jobs feed one store. The **wizard** has two
+  templates, *latest value / dimension* (with joins) and *windowed aggregate* (COUNT, SUM, AVG,
+  MIN, MAX, COUNT DISTINCT, with an optional reset when a key goes quiet and an optional
+  bootstrap from the lake history). **Expert mode** is plain SQL: a `SELECT` the app wraps, or a
+  full script. Every feature has live generated SQL, *Validate* (`EXPLAIN`), *Preview rows*,
+  *Deploy*, *Stop* (with a savepoint) and *Redeploy* (from the savepoint or the last retained
+  checkpoint);
+- **watches it run**: every feature and store page opens on an interactive data-flow diagram
+  (source → ingest → Fluss → Iceberg → job → store → lookup API), coloured by the Flink job
+  state, with records/s, moving edges while data flows, hover to trace a path, and a side panel
+  per node (schema and live sample, job SQL and deployments, store columns, a lookup tester,
+  Iceberg snapshots). `/pipeline` shows every store at once;
+- **serves the features**: the lookup API on `:9052`
+  (`GET /v1/stores/<store>/<key>`, `POST /v1/stores/<store>/lookup`) reads any store by its key.
+
+Definitions live in a registry (the `featurelake` database on the PostgreSQL `:5433`); a
+reconciler records each job's state, checkpoints and errors every 10 s. `bin/fl.py` and
+`GET /api/fl/export` / `POST /api/fl/import` move definitions as JSON. There is **no
+authentication** in this version: restrict the ports with the EC2 security group.
+
+## The demo features
+
+The betting demo is defined in `seed/betting.json` and imported by `install.sh` through the
+app, which deploys it. Five feature jobs each write only their own columns of one row per
+player; Fluss merges the partial updates. Every bet is looked up against that row the moment
+it arrives and scored by two demo jobs that are not features (`flink_sql/06` and `08`).
 
 | Feature | Job | Read from | How | Rule |
 |---|---|---|---|---|
-| `bets_last_10min` | `jobB1-bet-velocity` | bets | processing-time `OVER` 10 min, `HOP` reset | > 8: `FRAUD_HIGH` / `BOT_VELOCITY` |
-| `geo_mismatches_15min` | `jobD-geo-mismatches` | login_events | `COUNT(DISTINCT country) OVER` 15 min, reset | > 1: `FRAUD_HIGH` / `GEO_MISMATCH` |
-| `current_loss_streak` | `jobC2-loss-streak` | bet_settlements | `MATCH_RECOGNIZE (L+ W)` | ≥ 6: `RG_ALERT` / `LOSS_STREAK` |
-| `avg_stake_7d` (added by step 08) | `jobE-avg-stake-7d` | bets: Iceberg history, then the live Fluss tail | event-time `OVER` 7 days | bet > 5× average: `STAKE_SPIKE` |
-| `kyc_tier`, `balance`, `lifetime_deposits` | `jobA-cdc-dimensions` | PostgreSQL `players`, `player_wallets` | postgres-cdc join | context only |
+| `bets_last_10min` | `fl-player_feature_store-bets_last_10min` | bets | wizard: processing-time `COUNT` over 10 min, reset | > 8: `FRAUD_HIGH` / `BOT_VELOCITY` |
+| `geo_mismatches_15min` | `fl-…-geo_mismatches_15min` | login_events | wizard: `COUNT DISTINCT country` over 15 min, reset | > 1: `FRAUD_HIGH` / `GEO_MISMATCH` |
+| `current_loss_streak` | `fl-…-current_loss_streak` | bet_settlements | SQL: `MATCH_RECOGNIZE (L+ W)` | ≥ 6: `RG_ALERT` / `LOSS_STREAK` |
+| `avg_stake_7d` (complete mode) | `fl-…-avg_stake_7d` | bets: Iceberg history, then the live Fluss tail | wizard: event-time `AVG` over 7 days, from history | bet > 5× average: `STAKE_SPIKE` |
+| `kyc_tier`, `balance`, `lifetime_deposits` | `fl-…-player_dimensions` | PostgreSQL `players`, `player_wallets` | wizard: latest value, CDC join | context only |
+
+The hand-written SQL they came from (`flink_sql/01..08`) stays for reference and as the SQL
+editor's examples; `tests/test_sqlgen.py` checks that the app generates the same jobs.
 
 ```
  baseline-gen, outlier generator (:9050)
    │ bets · bet_settlements · login_events            players · player_wallets
    ▼                                                    ▼
- Kafka (cluster) ── ingest-kafka-to-fluss ──▶ Fluss log tables ──tiering (YARN)──▶ Iceberg (HMS · HDFS)
+ Kafka (cluster) ── fl-ingest-<topic> ──▶ Fluss log tables ──tiering (YARN)──▶ Iceberg (HMS · HDFS)
                                                 │                                     │
-                                                ▼                                     │ union read (job E)
-                         jobA (CDC) · jobB1 · jobC2 · jobD · jobE ◀──────────────────┘
+                                                ▼                                     │ union read (avg_stake_7d)
+                 one fl-player_feature_store-<feature> job per feature ◀─────────────┘
                                                 │ partial-column upserts
                                                 ▼
-                          fluss.betting.player_feature_store ──pyfluss──▶ inference API (:9051)
+                          fluss.betting.player_feature_store ──pyfluss──▶ lookup API (:9052), inference API (:9051)
                                                 │ lookup FOR SYSTEM_TIME AS OF proc_time
                                                 ▼
                 bets ─▶ risk-scoring-kafka-v2 ─▶ risk_scores (Kafka) ─▶ risk_score_log (PostgreSQL) ─▶ Grafana
@@ -67,8 +106,8 @@ checkout:
 ./start.sh cluster --tags fluss
 ```
 
-The node needs about 10 GB of free YARN memory for the Flink session (JobManager 2 GB,
-TaskManager 6 GB), on top of the tiering service.
+The node needs about 12 GB of free YARN memory for the Flink session (JobManager 2 GB,
+TaskManager 8 GB with 16 slots, one per job), on top of the tiering service.
 
 ## Install
 
@@ -85,22 +124,24 @@ git clone https://github.com/campossalex/cloudera-feature-lake.git && cd clouder
 ```
 
 `install.sh` checks the cluster, creates the Kafka topics, the HDFS directories and the
-PostgreSQL instance on `:5433`, builds a Python venv, downloads Grafana and three Flink jars
-(postgres-cdc, JDBC, the PostgreSQL driver), starts the Flink YARN session and SQL Gateway,
-starts the apps, and deploys the jobs. It ends by printing the URLs.
+PostgreSQL instance on `:5433` (with the app's `featurelake` registry), builds a Python venv,
+downloads Grafana and the extra Flink jars (postgres-cdc, mysql-cdc and the MySQL driver,
+JDBC and the PostgreSQL driver, avro-confluent-registry), starts the Flink YARN session and
+SQL Gateway, starts the apps, imports `seed/betting.json` into the app and deploys it, then
+deploys the two scoring jobs. It ends by printing the URLs.
 
 | Command | What it does |
 |---|---|
-| `./install.sh` | complete mode: ingest, tiering, the four feature jobs, scoring, then `avg_stake_7d` from the lake. 8 jobs. |
-| `./install.sh --simple` | simple mode: the feature and scoring jobs read Kafka directly. No Fluss log tables, no lake, no step 08. 6 jobs. |
-| `./install.sh --services-only` | everything except the Flink jobs: build the pipeline yourself in the Pipeline Builder |
+| `./install.sh` | complete mode: 3 ingest jobs (tiered), the 5 feature jobs, 2 scoring jobs. 10 jobs. |
+| `./install.sh --simple` | simple mode: the features read Kafka directly. No Fluss log tables, no lake, no `avg_stake_7d`. 6 jobs. |
+| `./install.sh --services-only` | everything except the Flink jobs: define and deploy features yourself in the app |
 | `./install.sh --reset` | `./uninstall.sh --data` first, then a clean install (also the way to switch modes) |
 | `./uninstall.sh` | stop the apps, the SQL Gateway and the Flink session. Data stays; `./install.sh` resumes. |
-| `./uninstall.sh --data` | also delete the topics, `fluss.betting`, the Iceberg tables, checkpoints and the PostgreSQL instance |
+| `./uninstall.sh --data` | also delete the topics, every Fluss database the app wrote to and its Iceberg tables, checkpoints, and the PostgreSQL instance (with the registry) |
 | `./uninstall.sh --all` | `--data`, plus `/opt/feature-lake` |
 
 `install.sh` is idempotent: rerun it after a `git pull`. Jobs that are already running are left
-alone and missing ones are deployed.
+alone and missing ones are deployed; the seed import updates the definitions in place.
 
 ## Open it
 
@@ -110,7 +151,8 @@ decides which ports you can reach; otherwise use an SSH tunnel.
 | Port | What |
 |---|---|
 | 8000 | homepage: architecture, links, connection details |
-| 8094 | SQL editor (`/`) and Pipeline Builder (`/pipeline`) |
+| 8094 | feature store app (`/stores`, `/sources`, `/pipeline`) and SQL editor (`/`) |
+| 9052 | feature lookup API (`/v1/stores/<store>/<key>`) |
 | 18081 | Flink Web UI of `feature-lake-session` |
 | 3000 | Grafana: risk pipeline dashboard, no login |
 | 9050 | outlier generator |
@@ -140,7 +182,13 @@ decides which ports you can reach; otherwise use an SSH tunnel.
    SELECT * FROM fluss.betting.player_feature_store WHERE player_id = 'BOT_001';
    ```
 
-   or through the inference API, which reads the same row with pyfluss:
+   or through the lookup API (also the store page's *Lookup* tab), which reads the row with pyfluss:
+
+   ```bash
+   curl -s http://localhost:9052/v1/stores/player_feature_store/BOT_001
+   ```
+
+   or the inference API, which scores a bet against it:
 
    ```bash
    curl -s -X POST http://localhost:9051/score -H 'Content-Type: application/json' -d '{"player_id": "BOT_001", "amount": 50}'
@@ -177,11 +225,17 @@ decides which ports you can reach; otherwise use an SSH tunnel.
 | `bin/flink-session.sh` | `start`, `status`, `stop`: the YARN session and the SQL Gateway |
 | `bin/postgres.sh` | the PostgreSQL instance on `:5433` (systemd unit `feature-lake-postgres`) |
 | `bin/services.sh` | `start`, `stop`, `restart`, `status` of the apps |
-| `bin/submit_sql.py` | runs a SQL file through the SQL Gateway, skipping jobs that already run |
+| `bin/submit_sql.py` | runs a SQL file through the SQL Gateway, skipping jobs that already run (`--only` picks jobs) |
+| `bin/fl.py` | the app from the command line: `import`, `deploy-all`, `job-names`, `databases` |
 | `bin/training_set.py` | point-in-time training set through the Iceberg REST Catalog |
-| `flink_sql/01..08` | the pipeline, in order |
+| `seed/betting.json` | the demo's sources, store and features, imported by `install.sh` |
+| `sql-editor/featurelake/` | the app: registry, SQL generation, deploy engine, discovery, graphs, `/api/fl/` |
+| `sql-editor/static/` | the SQL editor and the app's pages; `diagram.js` is the interactive diagram |
+| `feature_api/` | the lookup API (`:9052`) |
+| `tests/` | `python -m unittest discover -s tests`: SQL generation (golden files), registry, API, lookup API; no cluster needed |
+| `flink_sql/01..08` | the original hand-written pipeline: reference, SQL editor examples, and the scoring jobs |
 | `postgres/` | schema, CDC setup and the alert sink table |
-| `datagen/`, `inference_service/`, `sql-editor/`, `grafana/`, `homepage/` | the apps |
+| `datagen/`, `inference_service/`, `grafana/`, `homepage/` | the other apps |
 | `scripts/kafka-sources.sh` | the simple-mode rewrite of 05 and 06 |
 | `docs/cdp.md` | how it maps onto the cluster, gotchas, the reset runbook |
 

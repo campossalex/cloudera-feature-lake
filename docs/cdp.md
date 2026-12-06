@@ -35,12 +35,13 @@ cloudera-ce-aws already copies the Kafka, Iceberg, Hive and Fluss connector jars
 | `feature-lake.env` | `/opt/feature-lake` | endpoints and ports, detected once. Delete it to detect again. |
 | Kafka topics | `bets`, `bet_settlements`, `login_events`, `risk_scores`, `risk_scores_flask` | 4 partitions, replication 1 |
 | HDFS | `/feature-lake/{checkpoints,savepoints}`, `/user/ec2-user` | |
-| PostgreSQL | `:5433`, data in `/var/lib/pgsql/feature-lake`, unit `feature-lake-postgres` | `wal_level=logical` for CDC; Cloudera Manager's PostgreSQL is not touched |
-| Flink session | YARN app `feature-lake-session`, REST/UI pinned to `:18081` | JM 2 GB, TM 6 GB, 12 slots, checkpoints every 60 s to HDFS |
+| PostgreSQL | `:5433`, data in `/var/lib/pgsql/feature-lake`, unit `feature-lake-postgres` | `wal_level=logical` for CDC; databases `betting` (the demo) and `featurelake` (the app's registry); Cloudera Manager's PostgreSQL is not touched |
+| Flink session | YARN app `feature-lake-session`, REST/UI pinned to `:18081` | JM 2 GB, TM 8 GB, 16 slots, checkpoints every 60 s to HDFS, retained on cancel (the app redeploys from them) |
+| Flink jars | `/opt/feature-lake/flink-lib`, shipped to the session | postgres-cdc, mysql-cdc + MySQL driver, JDBC + PostgreSQL driver, avro-confluent-registry |
 | SQL Gateway | `:8083`, a local Java process bound to the session | own config without a checkpoint interval (see below) |
 | Python venv | `/opt/feature-lake/venv` (python3.11) | flask, kafka-python, pyfluss 1.0, pyiceberg, onnxruntime, scikit-learn |
 | Grafana OSS 11.3 | `/opt/feature-lake/grafana`, `:3000` | anonymous Admin, provisioned dashboard and datasource |
-| Apps | `/opt/feature-lake/app` | SQL editor `:8094`, outliers `:9050`, inference `:9051`, homepage `:8000`, baseline generator |
+| Apps | `/opt/feature-lake/app` | feature store app + SQL editor `:8094`, lookup API `:9052`, outliers `:9050`, inference `:9051`, homepage `:8000`, baseline generator |
 | Iceberg database | Hive database `betting` | created by Fluss tiering on the first commit |
 
 The SQL in `flink_sql/` holds `${VAR}` placeholders; `bin/render.sh` fills them from
@@ -49,21 +50,52 @@ so Fluss's `bets$lake` survives.
 
 ### The jobs
 
-`bin/submit_sql.py` runs each file through the SQL Gateway in one session, with
-`01_sources_and_catalogs.sql` as the init file. A job whose `pipeline.name` is already running
-is skipped, so reruns never duplicate.
+The feature jobs belong to the app (`sql-editor/featurelake/`). `install.sh` imports
+`seed/betting.json` through it (`bin/fl.py import`, with `--simple` in simple mode, which drops
+the materialization and `avg_stake_7d`) and calls `bin/fl.py deploy-all --all`. The app then:
 
-| Order | File | Jobs |
-|---|---|---|
-| 1 | `02_fluss_feature_store.sql` | none: creates `fluss.betting.player_feature_store` |
-| 2 | `03_ingest_to_fluss.sql` (complete) | `ingest-kafka-to-fluss` |
-| 3 | `04_cdc_dimensions.sql` | `jobA-cdc-dimensions` |
-| 4 | `05_feature_calculations.sql` | `jobB1-bet-velocity`, `jobC2-loss-streak`, `jobD-geo-mismatches` |
-| 5 | `06_risk_scoring_inference.sql` | `risk-scoring-kafka`, `risk-score-log-postgres` |
-| 6 | cancel `risk-scoring-kafka`, then `08_add_feature_avg_stake.sql` (complete) | `jobE-avg-stake-7d`, `risk-scoring-kafka-v2` |
+1. creates each store's Fluss table and adds any column it lacks (`ALTER TABLE … ADD`);
+2. creates each materialized source's Fluss table, sets the HDFS ACLs its Iceberg twin needs,
+   and deploys its ingest job `fl-ingest-<source>`;
+3. deploys one job per feature, `fl-<store>-<feature>`, each in its own gateway session with
+   the generated source DDL, then records the deployment in the registry.
 
-Complete mode ends with 8 running jobs, simple mode with 6. The tiering service is its own YARN
-application, not a job in the session.
+A job that already runs is left alone. Stopping a feature from the app takes a savepoint;
+redeploying resumes from it, or from the last retained checkpoint, when the generated SQL has
+not changed (otherwise it starts fresh). A reconciler thread checks Flink every 10 s and
+records each job's state, latest checkpoint and error.
+
+The two scoring jobs are not features. They still come from the SQL files, through
+`bin/submit_sql.py run --only <pipeline.name> <file>` (the file's DDL runs, only the named job
+is submitted): `risk-score-log-postgres` from `06`, and `risk-scoring-kafka-v2` from `08`
+(complete mode) or `risk-scoring-kafka` from `06` (simple mode).
+
+| Mode | Jobs |
+|---|---|
+| complete | `fl-ingest-{bets,bet_settlements,login_events}`, five `fl-player_feature_store-*`, two scoring jobs: 10 |
+| simple | four `fl-player_feature_store-*` (no `avg_stake_7d`), two scoring jobs: 6 |
+
+The tiering service is its own YARN application, not a job in the session.
+
+### The app's notes
+
+- **No authentication.** Anyone who reaches `:8094` can define, deploy and stop jobs, and
+  anyone who reaches `:9052` can read every store. Restrict both with the EC2 security group.
+- **Credentials in plain text.** A CDC source's database password is stored in the registry
+  as is (masked in every API response and page, and in the generated DDL the pages show; the
+  deployed job gets the real one).
+- **CDC slots.** Each job that reads a PostgreSQL CDC source creates its own replication slot,
+  `fl_<source>_<consumer>_<hash>`. Deleting a feature does not drop its slot, and an unused slot keeps
+  WAL forever: drop it with
+  `SELECT pg_drop_replication_slot('<slot>')` (list them in `pg_replication_slots`).
+  MySQL CDC jobs use a server id derived from the job name.
+- **Avro.** Kafka Avro sources use Flink's `avro-confluent` format against Schema Registry's
+  Confluent-compatible API (`http://<fqdn>:7788/api/v1/confluent`). Producers must write the
+  Confluent wire format (magic byte + schema id), e.g. with Confluent's serializer pointed at
+  that URL. Check that CSA does not ship a native Cloudera Schema Registry format you would
+  rather use before relying on it.
+- **Registry backups.** `curl :8094/api/fl/export > defs.json` saves every definition;
+  `bin/fl.py import defs.json` restores it.
 
 ## Gotchas
 
@@ -170,7 +202,9 @@ missing job only.
 ./install.sh
 ```
 
-It starts a new session and a new gateway, then resubmits every job. Fluss tables and the
+It starts a new session and a new gateway, then redeploys every job (the app restores each
+feature from its last retained checkpoint when its SQL is unchanged). The stores page's
+*Redeploy all* does the same for the features alone. Fluss tables and the
 Iceberg tier are kept. The ingest job resumes from the Kafka offsets it committed at its
 last checkpoint, so at most a minute of events lands in the log tables twice; the other
 jobs read Fluss from the latest offset.
@@ -182,9 +216,10 @@ jobs read Fluss from the latest offset.
 ./install.sh
 ```
 
-`--data` drops, in order: `fluss.betting` (through the gateway, before the session stops),
-the session and gateway, the Kafka topics and consumer groups, the Hive database `betting`
-(through Impala), `/feature-lake` on HDFS, and the PostgreSQL instance. The Fluss servers and
+`--data` drops, in order: every Fluss database the app's registry lists (`fluss.betting` for
+the demo; through the gateway, before the session stops),
+the session and gateway, the Kafka topics and consumer groups, the Hive databases of the same
+names (through Impala), `/feature-lake` on HDFS, and the PostgreSQL instance with the registry. The Fluss servers and
 the tiering service stay; they belong to cloudera-ce-aws.
 
 To switch between complete and simple mode, reset: `./install.sh --reset` or

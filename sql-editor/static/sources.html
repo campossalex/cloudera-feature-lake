@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/sql/sql.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/runmode/runmode.min.js"></script>
+<script>
+  // Before the stylesheets, so a saved theme applies on first paint (same key as the editor).
+  try { const t = localStorage.getItem("sqlEditor.theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
+</script>
+<link rel="stylesheet" href="/static/common.css">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/diagram.css">
+<script src="/static/common.js"></script>
+<script src="/static/app.js"></script>
+<script src="/static/diagram.js"></script>
+<title>Sources · Feature Lake</title>
+<style>
+  .wrap { max-width: 1400px; }
+  .split { display: grid; grid-template-columns: minmax(420px, 1.1fr) minmax(420px, 1fr); gap: 18px; align-items: start; }
+  @media (max-width: 1050px) { .split { grid-template-columns: 1fr; } }
+  fieldset { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px 14px; margin: 0 0 14px; background: var(--panel); }
+  legend { font-weight: 650; font-size: 13px; padding: 0 6px; }
+  .hint { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
+  #cols td:nth-child(4), #cols td:last-child { width: 34px; text-align: center; }
+  .kinds { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .kinds button { flex-direction: column; gap: 2px; padding: 10px 6px; }
+  .kinds button.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .kinds button span { font-size: 11.5px; color: var(--muted); }
+  .side { position: sticky; top: 12px; }
+  .side pre.code { max-height: 40vh; }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 14px 0; }
+  .bar .spacer { flex: 1; }
+  #list tr td:first-child b { display: block; }
+</style>
+</head>
+<body>
+<main><div class="wrap">
+  <div class="head">
+    <div>
+      <h1>Sources <span data-info>The inventory of everything features read: Kafka topics (JSON or Avro with Schema Registry), Fluss tables,
+        and PostgreSQL / MySQL tables through Flink CDC. A Kafka or CDC source can be materialized into a Fluss table
+        (one ingest job), optionally tiered to Iceberg, so features can replay its history.</span></h1>
+    </div>
+    <div class="row"><button class="primary" id="newBtn" type="button">Register source</button></div>
+  </div>
+  <div class="row" style="align-items:center;margin-bottom:10px">
+    <label class="chk">Feature store
+      <select id="storeFilter" aria-label="Filter by feature store"><option value="">All</option></select></label>
+    <span class="small muted" id="filterCount"></span>
+  </div>
+  <div id="listBox" class="card" style="padding:4px 8px"><div class="muted" style="padding:10px">Loading…</div></div>
+
+  <div id="editor" hidden style="margin-top:22px">
+    <h2 id="edTitle" style="margin-top:0">Register a source</h2>
+    <div class="split">
+      <div>
+        <fieldset>
+          <legend>Kind</legend>
+          <div class="kinds" id="kinds">
+            <button type="button" data-kind="kafka"><b>Kafka</b><span>JSON or Avro</span></button>
+            <button type="button" data-kind="fluss"><b>Fluss</b><span>log or PK table</span></button>
+            <button type="button" data-kind="cdc_postgres"><b>PostgreSQL</b><span>Flink CDC</span></button>
+            <button type="button" data-kind="cdc_mysql"><b>MySQL</b><span>Flink CDC</span></button>
+          </div>
+          <div class="grid2" style="margin-top:12px">
+            <label class="f"><span>Name</span><input id="sName" pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="orders"><small>Features refer to it as &lt;name&gt;_live.</small></label>
+            <label class="f" id="fmtBox"><span>Format</span><select id="sFormat"><option value="json">JSON</option><option value="avro">Avro (Schema Registry)</option></select></label>
+          </div>
+          <label class="f" style="margin-top:10px"><span>Description</span><input id="sDesc"></label>
+        </fieldset>
+        <fieldset>
+          <legend>Connection</legend>
+          <div class="grid2" id="conn"></div>
+          <div class="bar" style="margin-bottom:0"><button type="button" id="discover">Discover schema</button><span class="small muted" id="discMsg"></span></div>
+        </fieldset>
+        <fieldset>
+          <legend>Schema</legend>
+          <table class="t" id="cols"><thead><tr><th>Column</th><th>Type</th><th>Computed as</th><th title="Copied into the materialized Fluss table">Mat.</th><th></th></tr></thead><tbody></tbody></table>
+          <button type="button" class="small" id="addCol" style="margin-top:6px">+ Column</button>
+          <div class="grid2" style="margin-top:12px">
+            <label class="f"><span>Event time (watermark)</span><select id="wmCol"></select></label>
+            <label class="f"><span>Out-of-orderness, s</span><input id="wmDelay" type="number" min="0" value="5"></label>
+            <label class="f" id="pkBox"><span>Primary key</span><input id="sPk" class="mono" placeholder="id"><small>CDC: the table's key (comma-separated).</small></label>
+          </div>
+        </fieldset>
+        <fieldset id="matBox">
+          <legend>Materialize into Fluss</legend>
+          <label class="chk"><input type="checkbox" id="mOn"> Copy it into a Fluss table with one ingest job (features then read Fluss)</label>
+          <div class="grid2" id="mFields" style="margin-top:10px">
+            <label class="f"><span>Fluss database</span><input id="mDb" value="sources"></label>
+            <label class="f"><span>Table</span><input id="mTable" placeholder="(same as the name)"></label>
+            <label class="f"><span>Buckets</span><input id="mBuckets" type="number" min="1" value="4"></label>
+            <label class="f"><span>Bucket key</span><input id="mBucketKey" placeholder="customer_id"></label>
+          </div>
+          <label class="chk" style="margin-top:10px"><input type="checkbox" id="mTier"> Tier to Iceberg (history beyond the Fluss retention; union reads)</label>
+          <label class="f" style="margin-top:8px;max-width:200px"><span>Freshness</span><input id="mFresh" value="30s"></label>
+        </fieldset>
+        <div class="bar">
+          <button type="button" id="cancel">Cancel</button>
+          <button type="button" id="del" class="danger" hidden>Delete</button>
+          <span class="spacer"></span>
+          <button type="button" id="sample" title="Read a few rows through Flink">Sample rows</button>
+          <button type="button" id="save" class="primary">Save</button>
+        </div>
+        <div id="result"></div>
+      </div>
+      <div class="side">
+        <h3 style="margin-top:0">Generated Flink DDL</h3>
+        <div id="ddlErr" class="banner warn" hidden></div>
+        <div id="ddl"></div>
+      </div>
+    </div>
+  </div>
+</div></main>
+<script>
+appHeader("sources");
+const TYPES = ["STRING", "BIGINT", "INT", "DOUBLE", "FLOAT", "DECIMAL(12,2)", "DECIMAL(14,2)", "BOOLEAN", "DATE", "TIMESTAMP(3)", "TIMESTAMP_LTZ(3)", "BYTES"];
+const CONN = {
+  kafka: [["topic", "Topic", "bets", "topics"], ["startup", "Start from", ["earliest", "latest", "group"]], ["subject", "Schema Registry subject", "(topic)-value", "subjects", "avro"], ["bootstrap", "Bootstrap servers", "(cluster default)"]],
+  fluss: [["database", "Database", "betting", "flussDbs"], ["table", "Table", "bets", "flussTables"]],
+  cdc_postgres: [["host", "Host"], ["port", "Port", "5432"], ["database", "Database"], ["schema", "Schema", "public"], ["table", "Table", "", "pgTables"],
+                 ["username", "User"], ["password", "Password", "", null, null, "password"], ["publication", "Publication", "(all tables)"]],
+  cdc_mysql: [["host", "Host"], ["port", "Port", "3306"], ["database", "Database"], ["table", "Table", "", "pgTables"], ["username", "User"], ["password", "Password", "", null, null, "password"]],
+};
+let kind = "kafka", editing = null, sources = [];
+
+// ── inventory ──
+// The feature stores a source feeds: the stores of the features that read it.
+const storesOf = s => [...new Set((s.used_by || []).map(f => f.split(".")[0]))];
+const NONE = "__none__";
+async function loadList() {
+  try {
+    const [r, st] = await Promise.all([GET("/api/fl/sources"), GET("/api/fl/stores").catch(() => ({ stores: [] }))]);
+    sources = r.sources;
+    fillStoreFilter(st.stores.map(x => x.name));
+  } catch (e) { $("listBox").replaceChildren(h("div.error", { style: { padding: "10px" } }, e.message)); return; }
+  renderList();
+}
+function fillStoreFilter(names) {
+  const sel = $("storeFilter"), cur = sel.value || new URLSearchParams(location.search).get("store") || "";
+  sel.replaceChildren(h("option", { value: "" }, "All"), ...names.map(n => h("option", { value: n }, n)),
+                      h("option", { value: NONE }, "Not used by any store"));
+  sel.value = [...sel.options].some(o => o.value === cur) ? cur : "";
+}
+function renderList() {
+  const f = $("storeFilter").value;
+  const shown = sources.filter(s => !f || (f === NONE ? !storesOf(s).length : storesOf(s).includes(f)));
+  $("filterCount").textContent = f ? `${shown.length} of ${sources.length} sources` : "";
+  if (!sources.length) { $("listBox").replaceChildren(h("div.empty", { style: { border: 0 } }, "No source registered yet.")); return; }
+  if (!shown.length) { $("listBox").replaceChildren(h("div.empty", { style: { border: 0 } }, "No source matches this filter.")); return; }
+  $("listBox").replaceChildren(h("div.scroll-x", h("table.t", { id: "list" }, h("thead", h("tr", h("th", "Source"), h("th", "Kind"), h("th", "Reads"), h("th", "Schema"), h("th", "Materialized"), h("th", "Feature store"), h("th", "Used by"))),
+    h("tbody", shown.map(s => h("tr.click" + (editing === s.name ? ".sel" : ""), { onclick: () => edit(s.name) },
+      h("td", h("b", s.name), s.description ? h("span.small.muted", s.description) : null),
+      h("td", kindTag(s.kind), s.format ? [" ", h("span.tag", s.format.toUpperCase())] : null),
+      h("td.mono.small", connSummary(s)),
+      h("td.small", `${(s.columns || []).length} columns`, s.watermark?.column ? h("div.muted", `event time ${s.watermark.column}`) : null),
+      h("td.small", s.materialize ? [h("span.mono", s.relation), h("div", s.materialize.tiering ? h("span.tag.fluss", "tiered") : null, " ", stateBadge(s.ingest_status?.state))] : h("span.muted", "no")),
+      h("td.small", storesOf(s).length ? storesOf(s).map(st => h("div", h("a", { href: `/stores/${enc(st)}`, onclick: e => e.stopPropagation() }, st))) : h("span.muted", "-")),
+      h("td.small", (s.used_by || []).length ? s.used_by.map(f => { const [st, fn] = f.split("."); return h("div", h("a", { href: `/stores/${enc(st)}/features/${enc(fn)}`, onclick: e => e.stopPropagation() }, fn)); }) : h("span.muted", "-"))))))));
+}
+$("storeFilter").onchange = () => {
+  const v = $("storeFilter").value, u = new URL(location.href);
+  if (v) u.searchParams.set("store", v); else u.searchParams.delete("store");
+  history.replaceState(null, "", u.pathname + u.search);
+  renderList();
+};
+function connSummary(s) {
+  const c = s.connection || {};
+  if (s.kind === "kafka") return `topic ${c.topic}`;
+  if (s.kind === "fluss") return `fluss.${c.database}.${c.table}`;
+  return `${c.host}:${c.port || ""}/${c.database}.${c.schema ? c.schema + "." : ""}${c.table}`;
+}
+
+// ── editor ──
+function setKind(k, keep = {}) {
+  kind = k;
+  document.querySelectorAll("[data-kind]").forEach(b => b.classList.toggle("on", b.dataset.kind === k));
+  $("fmtBox").hidden = k !== "kafka";
+  $("pkBox").hidden = !k.startsWith("cdc");
+  $("matBox").hidden = k === "fluss";
+  $("conn").replaceChildren(...CONN[k].map(([key, label, ph, list, onlyFmt, type]) => {
+    const v = keep[key];
+    const input = Array.isArray(ph)
+      ? h("select", { "data-k": key }, ph.map(o => h("option", { selected: o === v }, o)))
+      : h("input" + (key === "port" ? "" : ".mono"), { "data-k": key, value: v ?? "", placeholder: ph || "", type: type || "text", list: list ? "dl-" + list : null });
+    const lab = h("label.f", { "data-fmt": onlyFmt || null }, h("span", label), input);
+    return lab;
+  }), ...["topics", "subjects", "flussDbs", "flussTables", "pgTables"].map(id => h("datalist", { id: "dl-" + id })));
+  fmtVisibility();
+  if (k === "kafka") GET("/api/fl/topics").then(r => fillList("topics", r.topics)).catch(() => {});
+  if (k === "kafka" && $("sFormat").value === "avro") GET("/api/fl/subjects").then(r => fillList("subjects", r.subjects)).catch(() => {});
+  if (k === "fluss") POST("/api/fl/discover", { kind: "fluss", connection: {} }).then(r => fillList("flussDbs", r.databases)).catch(() => {});
+  changed();
+}
+const fillList = (id, values) => $("dl-" + id)?.replaceChildren(...(values || []).map(v => h("option", { value: v })));
+function fmtVisibility() { document.querySelectorAll("[data-fmt]").forEach(l => l.hidden = $("sFormat").value !== l.dataset.fmt); }
+
+function colRow(c = {}) {
+  const tr = h("tr",
+    h("td", h("input.mono", { value: c.name || "", "aria-label": "Column name" })),
+    h("td", h("select", { "aria-label": "Type" }, TYPES.concat(TYPES.includes(c.type) || !c.type ? [] : [c.type]).map(t => h("option", { selected: t === (c.type || "STRING") }, t)))),
+    h("td", h("input.mono", { value: c.expr || "", placeholder: "(read from the source)", "aria-label": "Computed expression" })),
+    h("td", h("input", { type: "checkbox", checked: c.materialize !== false, title: "Copy into the materialized table", "aria-label": "Materialize" })),
+    h("td", h("button.small", { type: "button", title: "Remove", onclick: () => { tr.remove(); wmOptions(); changed(); } }, "✕")));
+  $("cols").tBodies[0].append(tr);
+}
+function readCols() {
+  return [...$("cols").tBodies[0].rows].map(r => {
+    const i = r.querySelectorAll("input, select");
+    const c = { name: i[0].value.trim(), type: i[1].value };
+    if (i[2].value.trim()) c.expr = i[2].value.trim();
+    if (!i[3].checked) c.materialize = false;
+    return c;
+  }).filter(c => c.name);
+}
+function wmOptions(cur) {
+  cur = cur ?? $("wmCol").value;
+  const ts = readCols().filter(c => /^TIMESTAMP/.test(c.type)).map(c => c.name);
+  $("wmCol").replaceChildren(h("option", { value: "" }, "(none: processing time only)"), ...ts.map(t => h("option", { selected: t === cur }, t)));
+}
+function readForm() {
+  const conn = {};
+  $("conn").querySelectorAll("[data-k]").forEach(el => {
+    if (el.closest("[hidden]")) return;
+    const v = el.value.trim(); if (v !== "") conn[el.dataset.k] = el.dataset.k === "port" ? +v : v;
+  });
+  const s = { name: $("sName").value.trim(), kind, description: $("sDesc").value.trim(), connection: conn, columns: readCols() };
+  if (kind === "kafka") s.format = $("sFormat").value;
+  if ($("wmCol").value) s.watermark = { column: $("wmCol").value, delay_seconds: +$("wmDelay").value || 0 };
+  if (kind.startsWith("cdc") && $("sPk").value.trim()) s.primary_key = $("sPk").value.split(",").map(x => x.trim()).filter(Boolean);
+  if (kind !== "fluss" && $("mOn").checked) {
+    s.materialize = { database: $("mDb").value.trim() || "sources", table: $("mTable").value.trim() || s.name, buckets: +$("mBuckets").value || 4,
+                      tiering: $("mTier").checked, freshness: $("mFresh").value.trim() || "30s" };
+    if ($("mBucketKey").value.trim()) s.materialize.bucket_key = $("mBucketKey").value.trim();
+  }
+  return s;
+}
+function writeForm(s) {
+  $("sName").value = s.name || ""; $("sName").disabled = !!editing;
+  $("sDesc").value = s.description || "";
+  $("sFormat").value = s.format || "json";
+  setKind(s.kind || "kafka", s.connection || {});
+  $("cols").tBodies[0].replaceChildren(); (s.columns || []).forEach(colRow);
+  wmOptions(s.watermark?.column || ""); $("wmDelay").value = s.watermark?.delay_seconds ?? 5;
+  $("sPk").value = (s.primary_key || []).join(", ");
+  const m = s.materialize;
+  $("mOn").checked = !!m; $("mDb").value = m?.database || "sources"; $("mTable").value = m?.table || ""; $("mBuckets").value = m?.buckets || 4;
+  $("mBucketKey").value = m?.bucket_key || ""; $("mTier").checked = !!m?.tiering; $("mFresh").value = m?.freshness || "30s";
+  matVisibility(); changed();
+}
+function matVisibility() { $("mFields").style.opacity = $("mOn").checked ? 1 : .45; $("mTier").disabled = !$("mOn").checked; }
+
+function openEditor(title) {
+  $("editor").hidden = false; $("edTitle").textContent = title; $("result").replaceChildren(); $("discMsg").textContent = "";
+  $("editor").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+async function edit(name) {
+  editing = name; loadList();
+  history.replaceState(null, "", `/sources/${enc(name)}${location.search}`);
+  try {
+    const s = await GET(`/api/fl/sources/${enc(name)}`);
+    openEditor(`Source ${name}`); $("del").hidden = false; writeForm(s);
+    if (s.ingest_job) $("result").replaceChildren(h("div.small", "Ingest job ", h("span.mono", s.ingest_job), ": ", stateBadge(s.ingest_status?.state), " ",
+      h("button.small", { type: "button", onclick: e => act(e.target, () => POST(`/api/fl/sources/${enc(name)}/deploy`, { restart: s.ingest_status?.state === "RUNNING" }), "Ingest job deployed").then(() => edit(name)) },
+        s.ingest_status?.state === "RUNNING" ? "Redeploy" : "Deploy")));
+  } catch (e) { toast(e.message, "err"); }
+}
+function newSource() {
+  editing = null; history.replaceState(null, "", "/sources" + location.search); loadList();
+  openEditor("Register a source"); $("del").hidden = true;
+  writeForm({ kind: "kafka", connection: { startup: "earliest" }, columns: [] });
+}
+
+// ── live DDL ──
+let ddlTimer, ddlSeq = 0;
+function changed() { clearTimeout(ddlTimer); ddlTimer = setTimeout(renderDdl, 300); }
+async function renderDdl() {
+  const seq = ++ddlSeq, s = readForm();
+  if (!s.name) s.name = "my_source";
+  try {
+    const r = await POST("/api/fl/sources/ddl", s);
+    if (seq !== ddlSeq) return;
+    $("ddlErr").hidden = true;
+    $("ddl").replaceChildren(
+      r.ddl ? sqlBlock(r.ddl) : h("div.small.muted", "A Fluss table is read straight from the fluss catalog: no DDL."),
+      r.views ? [h("h3", "Views for features"), sqlBlock(r.views)] : null,
+      r.materialized ? [h("h3", "Materialized table"), sqlBlock(r.materialized)] : null,
+      r.ingest ? [h("h3", "Ingest job"), sqlBlock(r.ingest)] : null);
+  } catch (e) { if (seq === ddlSeq) { $("ddlErr").hidden = false; $("ddlErr").textContent = e.message; } }
+}
+
+// ── actions ──
+$("discover").onclick = e => act(e.target, async () => {
+  const s = readForm();
+  $("discMsg").textContent = "";
+  const r = await POST("/api/fl/discover", { kind, format: s.format, connection: s.connection, name: editing });
+  if (r.databases) { fillList("flussDbs", r.databases); $("discMsg").textContent = `${r.databases.length} databases: pick one`; return; }
+  if (r.tables && !r.columns) { fillList(kind === "fluss" ? "flussTables" : "pgTables", r.tables); $("discMsg").textContent = `${r.tables.length} tables: pick one` + (r.warning ? ` · ${r.warning}` : ""); return; }
+  $("cols").tBodies[0].replaceChildren(); r.columns.forEach(colRow);
+  let wm = r.watermark?.column || "";
+  for (const sg of r.suggestions || []) if (sg.event_time) { colRow({ ...sg.event_time }); const src = [...$("cols").tBodies[0].rows].find(row => row.querySelector("input").value === sg.column); if (src) src.querySelectorAll("input")[2].checked = false; wm = wm || sg.event_time.name; }
+  for (const sg of r.suggestions || []) if (!sg.event_time && sg.watermark) wm = wm || sg.column;
+  wmOptions(wm);
+  if (r.primary_key?.length) $("sPk").value = r.primary_key.join(", ");
+  $("discMsg").textContent = `${r.columns.length} columns` + (r.subject ? ` from ${r.subject} v${r.version}` : r.sample ? ` from ${r.sample.length}+ messages` : "") + (r.tiered ? " · tiered" : "") + (wm ? ` · event time ${wm}` : "");
+  changed();
+});
+$("sample").onclick = e => act(e.target, async () => {
+  if (!editing) throw new Error("Save the source first: sampling reads it through Flink.");
+  $("result").replaceChildren(h("div.muted.small", "Reading up to 10 rows (up to 20 s)…"));
+  try { const r = await POST(`/api/fl/sources/${enc(editing)}/sample`, { limit: 10 }); $("result").replaceChildren(rowsTable(r.columns, r.rows)); }
+  catch (err) { $("result").replaceChildren(h("div.error", err.message)); }
+});
+$("save").onclick = e => act(e.target, async () => {
+  const s = readForm();
+  const r = editing ? await PUT(`/api/fl/sources/${enc(editing)}`, s) : await POST("/api/fl/sources", s);
+  toast(`Saved ${r.name}` + (r.materialize ? ": deploy its ingest job from here or with Redeploy all" : ""));
+  edit(r.name);
+}).catch(() => {});
+$("del").onclick = async e => {
+  const s = sources.find(x => x.name === editing);
+  if (s?.used_by?.length) { toast(`Used by ${s.used_by.join(", ")}: delete or change those features first.`, "warn"); return; }
+  if (!confirm(`Delete the source ${editing}?` + (s?.materialize ? " Its ingest job is stopped; the Fluss table is kept." : ""))) return;
+  await act(e.target, () => DEL(`/api/fl/sources/${enc(editing)}`));
+  $("editor").hidden = true; editing = null; history.replaceState(null, "", "/sources" + location.search); loadList();
+};
+$("cancel").onclick = () => { $("editor").hidden = true; editing = null; history.replaceState(null, "", "/sources" + location.search); loadList(); };
+$("newBtn").onclick = newSource;
+$("addCol").onclick = () => { colRow(); };
+document.querySelectorAll("[data-kind]").forEach(b => b.onclick = () => setKind(b.dataset.kind));
+$("sFormat").onchange = () => { fmtVisibility(); if ($("sFormat").value === "avro") GET("/api/fl/subjects").then(r => fillList("subjects", r.subjects)).catch(() => {}); changed(); };
+$("mOn").onchange = () => { matVisibility(); changed(); };
+$("editor").addEventListener("input", changed);
+$("editor").addEventListener("change", e => { if (e.target.closest("#cols")) wmOptions(); changed(); });
+$("conn").addEventListener("change", e => {
+  if (kind === "fluss" && e.target.dataset.k === "database" && e.target.value)
+    POST("/api/fl/discover", { kind: "fluss", connection: { database: e.target.value } }).then(r => fillList("flussTables", r.tables)).catch(() => {});
+});
+
+loadList();
+const initial = decodeURIComponent(location.pathname.split("/")[2] || "");
+if (initial) edit(initial);
+</script>
+</body>
+</html>

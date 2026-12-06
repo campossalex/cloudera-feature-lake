@@ -10,10 +10,11 @@ set -euo pipefail
 
 VARS='${FQDN} ${KAFKA_BOOTSTRAP} ${FLUSS_BOOTSTRAP} ${HMS_URI} ${HDFS_NN} ${ICEBERG_WAREHOUSE}
 ${ICEBERG_REST_URI} ${PG_HOST} ${PG_PORT} ${FL_HOME} ${GRAFANA_PORT} ${EDITOR_PORT}
-${FLINK_REST_PORT} ${OUTLIERS_PORT} ${INFERENCE_PORT} ${HOMEPAGE_PORT} ${GATEWAY_PORT}'
+${FLINK_REST_PORT} ${OUTLIERS_PORT} ${INFERENCE_PORT} ${HOMEPAGE_PORT} ${GATEWAY_PORT}
+${FEATURE_API_PORT}'
 export FQDN KAFKA_BOOTSTRAP FLUSS_BOOTSTRAP HMS_URI HDFS_NN ICEBERG_WAREHOUSE ICEBERG_REST_URI \
   PG_HOST PG_PORT FL_HOME GRAFANA_PORT EDITOR_PORT FLINK_REST_PORT OUTLIERS_PORT INFERENCE_PORT \
-  HOMEPAGE_PORT GATEWAY_PORT
+  HOMEPAGE_PORT GATEWAY_PORT FEATURE_API_PORT
 : "${ICEBERG_REST_URI:=}"
 
 command -v envsubst >/dev/null || die "envsubst not found: sudo dnf install -y gettext"
@@ -26,9 +27,12 @@ render() {   # render <src> <dst>
 mkdir -p "$FL_HOME/app" "$FL_HOME/sql"
 
 # Apps: plain copies (rsync --delete keeps reruns clean), then the templated files.
-for d in datagen inference_service sql-editor homepage grafana; do
+for d in datagen inference_service sql-editor feature_api homepage grafana; do
   rsync -a --delete --exclude '__pycache__' --exclude 'risk_model.onnx' "$REPO_DIR/$d/" "$FL_HOME/app/$d/"
 done
+# The demo's feature-store definitions, imported through the app by install.sh.
+mkdir -p "$FL_HOME/seed"
+render "$REPO_DIR/seed/betting.json" "$FL_HOME/seed/betting.json"
 render "$REPO_DIR/datagen/configuration/configuration.ini" "$FL_HOME/app/datagen/configuration/configuration.ini"
 render "$REPO_DIR/grafana/provisioning/datasources/postgres.yaml" "$FL_HOME/app/grafana/provisioning/datasources/postgres.yaml"
 render "$REPO_DIR/grafana/provisioning/dashboards/dashboard.yaml" "$FL_HOME/app/grafana/provisioning/dashboards/dashboard.yaml"

@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/sql/sql.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/runmode/runmode.min.js"></script>
+<script>
+  // Before the stylesheets, so a saved theme applies on first paint (same key as the editor).
+  try { const t = localStorage.getItem("sqlEditor.theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
+</script>
+<link rel="stylesheet" href="/static/common.css">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/diagram.css">
+<script src="/static/common.js"></script>
+<script src="/static/app.js"></script>
+<script src="/static/diagram.js"></script>
+<title>Feature stores · Feature Lake</title>
+<style>
+  .store h3 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+  .store .meta { color: var(--muted); font-size: 12.5px; margin: 2px 0 10px; font-family: var(--mono); }
+  .store .feats { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+  .store .feat { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  .store .feat .nm { flex: 1 0 40%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .store .feat .tpl { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .store .feat .state { flex: none; }
+  .stats { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+  .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; min-width: 130px; }
+  .stat b { display: block; font-size: 22px; line-height: 1.2; }
+  .stat span { color: var(--muted); font-size: 12px; }
+  #dims tr td:last-child { width: 30px; }
+</style>
+</head>
+<body>
+<main><div class="wrap">
+  <div class="head">
+    <div>
+      <h1>Feature stores <span data-info>A feature store is one Fluss primary-key table: a unique key, optional dimensions, and features.
+        Each feature is one Flink job that writes its own columns (partial updates) plus <code>last_updated_at</code>.
+        The lookup API serves every store by its key.</span></h1>
+    </div>
+    <div class="row">
+      <button id="importBtn" type="button" title="Import sources, stores and features from a JSON export">Import</button>
+      <a class="btn" href="/api/fl/export" download="feature-lake.json">Export</a>
+      <button id="deployAll" type="button" title="Create every table, then deploy every ingest job and every feature that should run but does not (after a Flink session restart)">Redeploy all</button>
+      <button id="newBtn" class="primary" type="button">New store</button>
+    </div>
+  </div>
+  <div id="banner"></div>
+  <div class="stats" id="stats"></div>
+  <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+    <h2 style="margin:0">Stores</h2>
+    <div class="seg icons" role="group" aria-label="View">
+      <button type="button" data-view="tiles" title="Tiles" aria-label="Tile view"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg></button><button type="button" data-view="list" title="List" aria-label="List view"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r=".8" fill="currentColor"/><circle cx="4" cy="12" r=".8" fill="currentColor"/><circle cx="4" cy="18" r=".8" fill="currentColor"/></svg></button>
+    </div>
+  </div>
+  <div id="list"><div class="muted">Loading…</div></div>
+</div></main>
+
+<dialog id="dlg"><form method="dialog" id="form">
+  <h2>New feature store</h2>
+  <div class="grid2">
+    <label class="f"><span>Name</span><input name="name" required pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="customer_features"><small>The Fluss table's name.</small></label>
+    <label class="f"><span>Fluss database</span><input name="database" required pattern="[A-Za-z_][A-Za-z0-9_]*" value="features"></label>
+    <label class="f"><span>Key column</span><input name="key_column" required pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="customer_id"><small>The unique id: the primary key and the lookup key.</small></label>
+    <label class="f"><span>Key type</span><select name="key_type"><option>STRING</option><option>BIGINT</option><option>INT</option></select></label>
+    <label class="f"><span>Buckets</span><input name="buckets" type="number" min="1" max="64" value="4"></label>
+  </div>
+  <label class="f" style="margin-top:12px"><span>Description</span><input name="description" placeholder="What is this store for?"></label>
+  <label class="chk" style="margin-top:12px"><input type="checkbox" name="tiering"> Tier to Iceberg (Fluss lake tiering): history in the lakehouse, queryable with Impala/Spark</label>
+  <h3>Dimensions <span class="muted small">(optional; features can also add dimension columns)</span></h3>
+  <table class="t" id="dims"><thead><tr><th>Name</th><th>Type</th><th></th></tr></thead><tbody></tbody></table>
+  <button type="button" class="small" id="addDim" style="margin-top:6px">+ Dimension</button>
+  <div class="error" id="formErr"></div>
+  <div class="actions"><button type="button" id="cancel">Cancel</button><button class="primary" id="create" value="create">Create store</button></div>
+</form></dialog>
+
+<input type="file" id="importFile" accept="application/json" hidden>
+
+<script>
+appHeader("stores");
+const TYPES = ["STRING", "BIGINT", "INT", "DOUBLE", "DECIMAL(14,2)", "BOOLEAN", "DATE", "TIMESTAMP(3)"];
+
+async function load() {
+  let data, ov;
+  try { [data, ov] = await Promise.all([GET("/api/fl/stores"), GET("/api/fl/overview")]); }
+  catch (e) { $("list").replaceChildren(h("div.banner.err", e.message)); return; }
+  const states = ov.job_states || {};
+  $("stats").replaceChildren(
+    stat(ov.stores, "stores"), stat(ov.features, "features"), stat(ov.sources, "sources", "/sources"),
+    stat(states.RUNNING || 0, "feature jobs running"));
+  $("banner").replaceChildren(ov.flink_error ? h("div.banner.warn", "Flink is not reachable, so job states are unknown.") : "");
+  if (!data.stores.length) {
+    $("list").replaceChildren(h("div.empty", "No feature store yet. ", h("button.link", { type: "button", onclick: openNew }, "Create the first one"),
+      " or import a definition."));
+    return;
+  }
+  lastStores = data.stores;
+  renderStores();
+}
+const stat = (n, label, href) => h(href ? "a.stat" : "div.stat", href ? { href } : null, h("b", n), h("span", label));
+
+// Tiles or list, remembered per browser.
+let view = store.get("storesView") === "list" ? "list" : "tiles", lastStores = [];
+function setView(v) {
+  view = v; store.set("storesView", v);
+  document.querySelectorAll("[data-view]").forEach(b => { b.classList.toggle("on", b.dataset.view === v); b.setAttribute("aria-pressed", b.dataset.view === v); });
+  renderStores();
+}
+document.querySelectorAll("[data-view]").forEach(b => b.onclick = () => setView(b.dataset.view));
+function renderStores() {
+  if (!lastStores.length) return;
+  const box = $("list");
+  if (view === "tiles") { box.className = "cards"; box.style.padding = ""; box.replaceChildren(...lastStores.map(card)); return; }
+  box.className = "card"; box.style.padding = "4px 8px";
+  box.replaceChildren(h("div.scroll-x", h("table.t",
+    h("thead", h("tr", h("th", "Store"), h("th", "Fluss table"), h("th", "Key"), h("th", "Features"), h("th", "Running"), h("th", "Columns"), h("th", "Tiering"))),
+    h("tbody", lastStores.map(s => {
+      const run = s.features.filter(f => f.status.state === "RUNNING").length, n = s.features.length;
+      return h("tr.click", { onclick: () => location.href = `/stores/${enc(s.name)}`, title: s.description || "" },
+        h("td", h("a", { href: `/stores/${enc(s.name)}` }, h("b", s.name)), s.description ? h("div.small.muted", s.description) : null),
+        h("td.mono.small", s.table),
+        h("td.mono.small", `${s.key_column} ${s.key_type}`),
+        h("td", n),
+        h("td", h("span.state." + (!n ? "none" : run === n ? "running" : run ? "starting" : "stopped"), `${run} / ${n}`)),
+        h("td", s.columns.filter(c => !c.deprecated).length),
+        h("td", s.tiering ? h("span.tag.fluss", "tiered") : h("span.muted", "off")));
+    })))));
+}
+function card(s) {
+  const run = s.features.filter(f => f.status.state === "RUNNING").length;
+  return h("a.card.store", { href: `/stores/${enc(s.name)}` },
+    h("h3", s.name, s.tiering ? h("span.tag.fluss", "tiered") : null),
+    h("div.meta", `${s.table} · key ${s.key_column} ${s.key_type}`),
+    s.description ? h("div.small", s.description) : null,
+    h("div.small.muted", { style: { marginTop: "8px" } }, `${s.features.length} feature${s.features.length === 1 ? "" : "s"} · ${run} running · ${s.columns.filter(c => !c.deprecated).length} columns`),
+    h("div.feats", s.features.slice(0, 8).map(f => h("div.feat", stateBadge(f.status.state), h("span.nm", f.name), h("span.small.muted.tpl", { title: f.template }, f.template)))),
+    s.features.length > 8 ? h("div.small.muted", `+${s.features.length - 8} more`) : null);
+}
+
+function dimRow(d = {}) {
+  const tr = h("tr", h("td", h("input", { value: d.name || "", placeholder: "segment", "aria-label": "Dimension name" })),
+    h("td", h("select", { "aria-label": "Dimension type" }, TYPES.map(t => h("option", { selected: t === d.type }, t)))),
+    h("td", h("button.small", { type: "button", title: "Remove", onclick: () => tr.remove() }, "✕")));
+  $("dims").tBodies[0].append(tr);
+}
+function openNew() { $("form").reset(); $("dims").tBodies[0].replaceChildren(); $("formErr").textContent = ""; $("dlg").showModal(); }
+$("newBtn").onclick = openNew;
+$("cancel").onclick = () => $("dlg").close();
+$("addDim").onclick = () => dimRow();
+$("form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const fd = new FormData($("form"));
+  const body = Object.fromEntries(fd.entries());
+  body.tiering = fd.has("tiering"); body.buckets = +body.buckets;
+  body.dimensions = [...$("dims").tBodies[0].rows].map(r => ({ name: r.cells[0].querySelector("input").value.trim(), type: r.cells[1].querySelector("select").value }))
+    .filter(d => d.name);
+  try {
+    const s = await POST("/api/fl/stores", body);
+    location.href = `/stores/${enc(s.name)}`;
+  } catch (err) { $("formErr").textContent = err.message; }
+});
+
+$("deployAll").onclick = e => act(e.target, () => POST("/api/fl/deploy-all", { features: "desired" }), r => {
+  const n = Object.keys(r.features || {}).length + Object.keys(r.ingest || {}).length, errs = Object.keys(r.errors || {});
+  return errs.length ? `Deployed ${n}; errors: ${errs.join(", ")}` : `Checked every store; ${n} jobs deployed or already running`;
+}).then(load);
+$("importBtn").onclick = () => $("importFile").click();
+$("importFile").onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const data = JSON.parse(await f.text());
+    const r = await POST("/api/fl/import", { data });
+    toast(`Imported ${r.sources.length} sources, ${r.stores.length} stores, ${r.features.length} features (not deployed: use Redeploy all or each feature's Deploy)`);
+    load();
+  } catch (err) { toast(err.message, "err"); }
+  e.target.value = "";
+};
+setView(view);
+load();
+setInterval(() => { if (!document.hidden && !$("dlg").open) load(); }, 10000);
+</script>
+</body>
+</html>

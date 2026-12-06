@@ -1,0 +1,198 @@
+"""SQL generation: golden files for every generated script, plus equivalence with the
+hand-written jobs the seed replaces (flink_sql/05 and 08).
+
+    python3 -m unittest discover -s tests            # from the repo root
+    UPDATE_GOLDEN=1 python3 -m unittest discover -s tests   # rewrite tests/golden/
+"""
+import copy
+import os
+import re
+import unittest
+
+from helpers import ENV, ROOT, norm, seed
+
+from featurelake import sqlgen
+from featurelake.gateway import split_statements
+
+GOLDEN = os.path.join(ROOT, "tests", "golden")
+
+
+def inserts(script):
+    """The INSERT statements of a script, STATEMENT SETs opened up."""
+    out = []
+    for stmt in split_statements(script):
+        m = re.match(r"\s*EXECUTE\s+STATEMENT\s+SET\s+BEGIN(.*)END\s*$", stmt, re.S | re.I)
+        if m:
+            out += [s for s in split_statements(m.group(1))]
+        elif re.match(r"\s*INSERT\b", stmt, re.I):
+            out.append(stmt)
+    return out
+
+
+def original_job(rel, pipeline):
+    with open(os.path.join(ROOT, "flink_sql", rel)) as f:
+        text = f.read()
+    stmts = split_statements(text)
+    i = next(i for i, s in enumerate(stmts) if f"'{pipeline}'" in s)
+    return inserts(stmts[i + 1] + ";")
+
+
+class Golden(unittest.TestCase):
+    """Every script the seed generates, byte for byte."""
+
+    def setUp(self):
+        self.d = seed()
+        self.sources = {s["name"]: s for s in self.d["sources"]}
+        self.store = self.d["stores"][0]
+
+    def check(self, name, text):
+        path = os.path.join(GOLDEN, name)
+        if os.environ.get("UPDATE_GOLDEN") or not os.path.exists(path):
+            os.makedirs(GOLDEN, exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        with open(path) as f:
+            self.assertEqual(f.read(), text, f"{name} changed: rerun with UPDATE_GOLDEN=1 if intended")
+
+    def test_features(self):
+        for f in self.d["features"]:
+            self.check(f"feature_{f['name']}.sql", sqlgen.feature_script(self.store, f, self.sources, ENV))
+
+    def test_ingest(self):
+        for s in self.d["sources"]:
+            if sqlgen.is_materialized(s):
+                self.check(f"ingest_{s['name']}.sql", sqlgen.ingest_script(s, ENV) + "\n" + sqlgen.materialized_ddl(s))
+
+    def test_store(self):
+        cols = [{"name": o["name"], "type": o["type"]} for f in self.d["features"] for o in f["outputs"]]
+        self.check("store_player_feature_store.sql", sqlgen.store_ddl(self.store, cols))
+
+
+class Equivalence(unittest.TestCase):
+    """The seed's features generate the same INSERTs as the hand-written jobs."""
+
+    def setUp(self):
+        d = seed()
+        self.sources = {s["name"]: s for s in d["sources"]}
+        self.store = d["stores"][0]
+        self.features = {f["name"]: f for f in d["features"]}
+
+    def same(self, feature, rel, pipeline, swap=()):
+        got = inserts(sqlgen.feature_script(self.store, self.features[feature], self.sources, ENV))
+        want = original_job(rel, pipeline)
+        self.assertEqual(len(got), len(want))
+        for g, w in zip(got, want):
+            g = norm(g)
+            for a, b in swap:
+                g = g.replace(a, b)
+            self.assertEqual(g, norm(w))
+
+    def test_bet_velocity(self):
+        self.same("bets_last_10min", "05_feature_calculations.sql", "jobB1-bet-velocity")
+
+    def test_geo_mismatches(self):
+        self.same("geo_mismatches_15min", "05_feature_calculations.sql", "jobD-geo-mismatches")
+
+    def test_loss_streak(self):
+        self.same("current_loss_streak", "05_feature_calculations.sql", "jobC2-loss-streak")
+
+    def test_avg_stake(self):
+        # 08 reads the table directly; the app reads it through the bets_history view.
+        self.same("avg_stake_7d", "08_add_feature_avg_stake.sql", "jobE-avg-stake-7d",
+                  swap=[("bets_history", "fluss.betting.bets")])
+
+
+class Generation(unittest.TestCase):
+    def setUp(self):
+        d = seed()
+        self.sources = {s["name"]: s for s in d["sources"]}
+        self.store = d["stores"][0]
+        self.features = {f["name"]: f for f in d["features"]}
+
+    def test_direct_kafka_reads_latest_offset(self):
+        src = copy.deepcopy(self.sources)
+        src["bets"]["materialize"] = None
+        script = sqlgen.feature_script(self.store, self.features["bets_last_10min"], src, ENV)
+        self.assertIn("CREATE TEMPORARY TABLE src_bets", script)
+        self.assertIn("FROM src_bets /*+ OPTIONS('scan.startup.mode' = 'latest-offset') */", script)
+        self.assertIn("'properties.group.id'          = 'feature-lake.fl-player_feature_store-bets_last_10min'", script)
+
+    def test_history_needs_fluss(self):
+        src = copy.deepcopy(self.sources)
+        src["bets"]["materialize"] = None
+        with self.assertRaises(sqlgen.DefinitionError):
+            sqlgen.feature_script(self.store, self.features["avg_stake_7d"], src, ENV)
+
+    def test_avro_source(self):
+        s = {"name": "orders", "kind": "kafka", "format": "avro",
+             "connection": {"topic": "orders", "startup": "latest", "subject": "orders-value"},
+             "columns": [{"name": "order_id", "type": "STRING"}, {"name": "ts", "type": "TIMESTAMP(3)"}],
+             "watermark": {"column": "ts", "delay_seconds": 1}}
+        ddl = sqlgen.source_ddl(s, "job", ENV)
+        self.assertIn("'format'                       = 'avro-confluent'", ddl)
+        self.assertIn("'avro-confluent.url'           = 'http://sr.example:7788/api/v1/confluent'", ddl)
+        self.assertIn("'avro-confluent.subject'       = 'orders-value'", ddl)
+        self.assertIn("WATERMARK FOR ts AS ts - INTERVAL '1' SECOND", ddl)
+
+    def test_mysql_cdc(self):
+        s = {"name": "accounts", "kind": "cdc_mysql",
+             "connection": {"host": "db", "port": 3306, "database": "shop", "table": "accounts",
+                            "username": "u", "password": "p"},
+             "columns": [{"name": "id", "type": "BIGINT"}, {"name": "tier", "type": "STRING"}],
+             "primary_key": ["id"]}
+        ddl = sqlgen.source_ddl(s, "job-a", ENV)
+        self.assertIn("'connector'        = 'mysql-cdc'", ddl)
+        self.assertIn("PRIMARY KEY (id) NOT ENFORCED", ddl)
+        self.assertNotEqual(sqlgen.mysql_server_id(s, "job-a"), sqlgen.mysql_server_id(s, "job-b"))
+
+    def test_cdc_needs_primary_key(self):
+        s = dict(self.sources["players"], primary_key=[])
+        with self.assertRaises(sqlgen.DefinitionError):
+            sqlgen.source_ddl(s, "job", ENV)
+
+    def test_slots_are_per_job(self):
+        p = self.sources["players"]
+        a, b = sqlgen.slot_name(p, "job-a"), sqlgen.slot_name(p, "job-b")
+        self.assertNotEqual(a, b)
+        self.assertLessEqual(len(a), 63)
+        self.assertRegex(a, r"^[a-z0-9_]+$")
+
+    def test_filter_view(self):
+        f = copy.deepcopy(self.features["bets_last_10min"])
+        f["name"] = "live_bets_10min"
+        f["spec"]["filter"] = "bet_type = 'live'"
+        f["outputs"] = [{"name": "live_bets_10min", "type": "BIGINT"}]
+        script = sqlgen.feature_script(self.store, f, self.sources, ENV)
+        self.assertIn("CREATE TEMPORARY VIEW live_bets_10min_events AS\nSELECT * FROM bets_live\nWHERE bet_type = 'live';", script)
+        self.assertIn("HOP(TABLE live_bets_10min_events,", script)
+
+    def test_processing_last_updated(self):
+        f = copy.deepcopy(self.features["bets_last_10min"])
+        f["last_updated"] = "processing"
+        script = sqlgen.feature_script(self.store, f, self.sources, ENV)
+        self.assertIn("CAST(CURRENT_TIMESTAMP AS TIMESTAMP(3)) AS last_updated_at", script)
+
+    def test_expert_full_script(self):
+        f = {"store": "player_feature_store", "name": "x", "mode": "sql", "sources": ["bets"],
+             "outputs": [{"name": "x", "type": "BIGINT"}],
+             "sql": "INSERT INTO ${STORE} (player_id, x) SELECT player_id, 1 FROM bets_live"}
+        script = sqlgen.feature_script(self.store, f, self.sources, ENV)
+        self.assertIn("INSERT INTO fluss.betting.player_feature_store (player_id, x) SELECT player_id, 1 FROM bets_live;", script)
+
+    def test_preview(self):
+        setup, select = sqlgen.preview_query(self.store, self.features["bets_last_10min"], self.sources, ENV, 5)
+        self.assertTrue(select.startswith("SELECT * FROM (\nSELECT\n  player_id,"))
+        self.assertTrue(select.endswith(") LIMIT 5"))
+        self.assertIn("CREATE TEMPORARY VIEW bets_live", setup)
+
+    def test_rejects_bad_identifiers(self):
+        with self.assertRaises(sqlgen.DefinitionError):
+            sqlgen.check_ident("drop table;")
+        with self.assertRaises(sqlgen.DefinitionError):
+            sqlgen.check_type("STRING); DROP")
+        with self.assertRaises(sqlgen.DefinitionError):
+            sqlgen.interval(5, "WEEK")
+
+
+if __name__ == "__main__":
+    unittest.main()

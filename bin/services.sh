@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The feature store's own processes, run in the background under $FL_HOME (no Docker):
 #
-#   editor     SQL editor + Pipeline Builder (Flask)       :$EDITOR_PORT   (8094)
+#   editor     feature-store app + SQL editor (Flask)      :$EDITOR_PORT   (8094)
+#   featureapi feature lookup API (Flask, Fluss lookups)   :$FEATURE_API_PORT (9052)
 #   datagen    baseline event generator → Kafka + Postgres
 #   outliers   outlier generator, fires archetypes (Flask) :$OUTLIERS_PORT (9050)
 #   inference  inference API, Fluss lookups (Flask)        :$INFERENCE_PORT (9051)
@@ -16,7 +17,7 @@
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 
-ALL=(editor datagen outliers inference grafana homepage)
+ALL=(editor featureapi datagen outliers inference grafana homepage)
 APP=$FL_HOME/app
 VENV=$FL_HOME/venv
 GRAFANA_VERSION=${GRAFANA_VERSION:-11.3.0}
@@ -60,9 +61,12 @@ start_one() {
     editor)
       GATEWAY_URL=http://localhost:$GATEWAY_PORT FLINK_URL=$flink_url SQL_DIR=$FL_HOME/sql \
       LAKEHOUSE=$([ "${MODE:-complete}" = simple ] && echo 0 || echo 1) PRELOAD_DDL=false \
-      YARN_RM_URL=http://$FQDN:8088 PORT=$EDITOR_PORT \
+      YARN_RM_URL=http://$FQDN:8088 PORT=$EDITOR_PORT FEATURE_API_URL=http://localhost:$FEATURE_API_PORT \
         launch editor "$APP/sql-editor" "$VENV/bin/python" app.py
-      wait_url "http://localhost:$EDITOR_PORT/" 20 || warn "editor not answering: $LOGS/editor.log" ;;
+      wait_url "http://localhost:$EDITOR_PORT/api/fl/overview" 30 || warn "editor not answering: $LOGS/editor.log" ;;
+    featureapi)
+      PORT=$FEATURE_API_PORT launch featureapi "$APP/feature_api" "$VENV/bin/python" -u app.py
+      wait_url "http://localhost:$FEATURE_API_PORT/v1/stores" 30 || warn "feature API not answering: $LOGS/featureapi.log" ;;
     datagen)
       launch datagen "$APP/datagen" "$VENV/bin/python" -u baseline_generator.py ;;
     outliers)

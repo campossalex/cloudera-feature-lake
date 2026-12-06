@@ -69,7 +69,7 @@ done
 ok "Flink parcel with the Fluss, Iceberg and Kafka jars"
 yarn node -list >/dev/null 2>&1 || die "YARN does not answer (yarn node -list)"
 avail=$(curl -fs "http://$FQDN:8088/ws/v1/cluster/metrics" | python3 -c 'import json,sys; print(json.load(sys.stdin)["clusterMetrics"]["availableMB"])' 2>/dev/null || echo 0)
-if [ "$avail" -lt 10240 ]; then warn "YARN has ${avail} MB free; the session needs ~8.5 GB (JM 2g + TM 6g)"; else ok "YARN: ${avail} MB free"; fi
+if [ "$avail" -lt 12288 ]; then warn "YARN has ${avail} MB free; the session needs ~10.5 GB (JM 2g + TM 8g)"; else ok "YARN: ${avail} MB free"; fi
 for t in curl rsync envsubst java hadoop kafka-topics; do command -v $t >/dev/null || die "$t not found"; done
 PYTHON=${PYTHON:-$(command -v python3.11 || command -v python3.12 || true)}
 [ -n "$PYTHON" ] || die "python3.11 not found"
@@ -110,6 +110,8 @@ GRAFANA_PORT=$GRAFANA_PORT
 HOMEPAGE_PORT=$HOMEPAGE_PORT
 OUTLIERS_PORT=$OUTLIERS_PORT
 INFERENCE_PORT=$INFERENCE_PORT
+FEATURE_API_PORT=$FEATURE_API_PORT
+SCHEMA_REGISTRY_URL=$SCHEMA_REGISTRY_URL
 EOF
 fi
 set -a; . "$FL_HOME/feature-lake.env"; set +a
@@ -196,29 +198,31 @@ bin/services.sh start
 # ── 11. Flink jobs ───────────────────────────────────────────────────────────
 PY=$FL_HOME/venv/bin/python
 if [ "$SERVICES_ONLY" = 1 ]; then
-  log "--services-only: no Flink job deployed. Build the pipeline in the SQL editor (/pipeline)."
+  log "--services-only: no Flink job deployed. Define features in the app (/stores)."
 else
-  log "Deploying the Flink jobs"
+  # The features are defined in the app (seed/betting.json) and deployed by it: the app
+  # creates the Fluss tables, sets the HDFS ACLs for tiering, and submits one job per
+  # materialized source and per feature. The two scoring jobs are not features: they
+  # still come from the SQL files. Simple mode: no Fluss log tables and no lake, so no
+  # ingest jobs and no feature that needs 7 days of history (avg_stake_7d).
+  log "Importing the feature-store definitions (seed/betting.json)"
+  SIMPLE=$([ "$MODE" = simple ] && echo --simple || true)
+  $PY bin/fl.py import "$FL_HOME/seed/betting.json" $SIMPLE
+  log "Deploying the feature store through the app"
+  $PY bin/fl.py deploy-all --all || warn "some jobs did not deploy: see the feature store pages (/stores)"
+  log "Deploying the scoring jobs"
   if [ "$MODE" = complete ]; then
-    $PY bin/submit_sql.py run 02_fluss_feature_store.sql 03_ingest_to_fluss.sql
-    # The Fluss servers create the Iceberg tables as fluss:hive, mode 660/770. The tiering
-    # service runs as flink and the Flink session (job E's union read) as ec2-user: give
-    # them access, inherited by every file tiering writes later.
-    LAKE_DB=/warehouse/tablespace/external/hive/betting.db
-    sudo -u hdfs hdfs dfs -setfacl -R -m "user:flink:rwx,user:$(id -un):r-x,default:user:flink:rwx,default:user:$(id -un):r-x" "$LAKE_DB" \
-      && ok "HDFS ACLs on $LAKE_DB for flink and $(id -un)" || warn "could not set ACLs on $LAKE_DB: tiering may fail to read it"
-    $PY bin/submit_sql.py run 04_cdc_dimensions.sql 05_feature_calculations.sql 06_risk_scoring_inference.sql
-    # 08 replaces the scorer with v2 (STAKE_SPIKE); two scorers would double every score.
-    $PY bin/submit_sql.py cancel risk-scoring-kafka
-    $PY bin/submit_sql.py run 08_add_feature_avg_stake.sql
-    EXPECTED=(ingest-kafka-to-fluss jobA-cdc-dimensions jobB1-bet-velocity jobC2-loss-streak
-              jobD-geo-mismatches risk-score-log-postgres jobE-avg-stake-7d risk-scoring-kafka-v2)
+    # 06 holds both scorers; v2 (08, with STAKE_SPIKE) replaces the first one: two
+    # scorers would double every score.
+    $PY bin/submit_sql.py run --only risk-score-log-postgres 06_risk_scoring_inference.sql
+    $PY bin/submit_sql.py run --only risk-scoring-kafka-v2 08_add_feature_avg_stake.sql
+    SCORING=(risk-score-log-postgres risk-scoring-kafka-v2)
   else
-    $PY bin/submit_sql.py run 02_fluss_feature_store.sql 04_cdc_dimensions.sql \
-      05_feature_calculations.sql 06_risk_scoring_inference.sql
-    EXPECTED=(jobA-cdc-dimensions jobB1-bet-velocity jobC2-loss-streak jobD-geo-mismatches
-              risk-scoring-kafka risk-score-log-postgres)
+    $PY bin/submit_sql.py run --only risk-scoring-kafka,risk-score-log-postgres 06_risk_scoring_inference.sql
+    SCORING=(risk-scoring-kafka risk-score-log-postgres)
   fi
+  mapfile -t FEATURE_JOBS < <($PY bin/fl.py job-names)
+  EXPECTED=("${FEATURE_JOBS[@]}" "${SCORING[@]}")
   log "Waiting for ${#EXPECTED[@]} jobs to be RUNNING"
   $PY bin/submit_sql.py wait "${EXPECTED[@]}"
 fi
@@ -232,7 +236,9 @@ cat <<EOF
   Real-time feature store is up ($MODE mode).
 
   Homepage           http://$H:$HOMEPAGE_PORT
-  SQL editor         http://$H:$EDITOR_PORT          (Pipeline Builder: /pipeline)
+  Feature store app  http://$H:$EDITOR_PORT/stores   (sources: /sources, diagram: /pipeline,
+                                                     SQL editor: /)
+  Feature lookup API http://$H:$FEATURE_API_PORT     (curl .../v1/stores/player_feature_store/BOT_001)
   Flink UI           http://$H:$FLINK_REST_PORT
   Grafana            http://$H:$GRAFANA_PORT
   Outlier generator  http://$H:$OUTLIERS_PORT

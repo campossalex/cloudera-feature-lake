@@ -5,6 +5,8 @@ flask==3.1.*
 requests==2.32.*
 kafka-python==2.0.*
 psycopg2-binary==2.9.*
+# MySQL CDC sources: schema discovery in the source wizard
+PyMySQL==1.1.*
 faker
 # Fluss Python client: must match the Fluss server deployed by cloudera-ce-aws (1.0.0)
 pyfluss==1.0.0

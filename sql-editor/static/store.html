@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/sql/sql.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/runmode/runmode.min.js"></script>
+<script>
+  // Before the stylesheets, so a saved theme applies on first paint (same key as the editor).
+  try { const t = localStorage.getItem("sqlEditor.theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
+</script>
+<link rel="stylesheet" href="/static/common.css">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/diagram.css">
+<script src="/static/common.js"></script>
+<script src="/static/app.js"></script>
+<script src="/static/diagram.js"></script>
+<title>Feature store · Feature Lake</title>
+<style>
+  #diagram { height: min(560px, 62vh); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .wrap { max-width: 1400px; }
+  td .acts { display: flex; gap: 4px; justify-content: flex-end; }
+  .lookup { display: flex; gap: 6px; max-width: 520px; }
+  .lookup input { flex: 1; }
+</style>
+</head>
+<body>
+<main><div class="wrap">
+  <div class="head">
+    <div>
+      <h1 id="title">…</h1>
+      <div class="muted mono" id="meta"></div>
+    </div>
+    <div class="row">
+      <button id="deployStore" type="button" title="Create the table if needed, then deploy every feature of this store that is not running">Deploy all features</button>
+      <button id="delStore" type="button" class="danger">Delete</button>
+      <a class="btn primary" id="newFeat">New feature</a>
+    </div>
+  </div>
+  <div id="diagram"></div>
+  <div class="tabs" role="tablist">
+    <button class="on" data-tab="features" type="button">Features</button>
+    <button data-tab="columns" type="button">Columns</button>
+    <button data-tab="lookup" type="button">Lookup</button>
+    <button data-tab="ddl" type="button">Table DDL</button>
+  </div>
+  <section data-pane="features"></section>
+  <section data-pane="columns" hidden></section>
+  <section data-pane="lookup" hidden></section>
+  <section data-pane="ddl" hidden></section>
+</div></main>
+<script>
+const NAME = decodeURIComponent(location.pathname.split("/")[2]);
+appHeader("stores", [["Feature stores", "/stores"], NAME]);
+$("newFeat").href = `/stores/${enc(NAME)}/features/new`;
+const base = `/api/fl/stores/${enc(NAME)}`;
+const pane = n => document.querySelector(`[data-pane="${n}"]`);
+document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x === b));
+  document.querySelectorAll("[data-pane]").forEach(p => p.hidden = p.dataset.pane !== b.dataset.tab);
+  if (b.dataset.tab === "ddl") loadDdl();
+});
+
+const diagram = new FLDiagram($("diagram"), {
+  graphUrl: `/api/fl/graph/store/${enc(NAME)}`, statusUrl: `/api/fl/graph/store/${enc(NAME)}/status`,
+  emptyText: "No feature yet: add one with New feature.", onChange: () => load(),
+});
+
+let st;
+async function load() {
+  try { st = await GET(base); } catch (e) { $("title").textContent = NAME; $("meta").replaceChildren(h("span.error", e.message)); return; }
+  $("title").replaceChildren(st.name, st.tiering ? h("span.tag.fluss", "tiered") : null, st.description ? infoTip(st.description) : null);
+  $("meta").textContent = `${st.table} · key ${st.key_column} ${st.key_type} · ${st.buckets} buckets`;
+  renderFeatures(); renderColumns(); renderLookup();
+}
+
+function renderFeatures() {
+  const p = pane("features");
+  if (!st.features.length) { p.replaceChildren(h("div.empty", "No feature yet. ", h("a", { href: `/stores/${enc(NAME)}/features/new` }, "Create one"), ": a wizard for latest values and windowed aggregates, or plain SQL.")); return; }
+  p.replaceChildren(h("table.t", h("thead", h("tr", h("th", "Feature"), h("th", "How"), h("th", "Writes"), h("th", "State"), h("th", "v"), h("th"))),
+    h("tbody", st.features.map(f => {
+      const url = `${base}/features/${enc(f.name)}`, running = f.status.state === "RUNNING";
+      return h("tr.click", { onclick: e => { if (!e.target.closest("button")) location.href = `/stores/${enc(NAME)}/features/${enc(f.name)}`; } },
+        h("td", h("b", f.name), f.description ? h("div.small.muted", f.description) : null),
+        h("td.small", h("span.tag", f.mode === "sql" ? "SQL" : "wizard"), " ", f.template),
+        h("td", f.outputs.map(o => [h("span.tag.feat", o), " "])),
+        h("td", stateBadge(f.status.state), f.status.deployment?.error ? h("div.error", { style: { maxWidth: "300px" } }, f.status.deployment.error.slice(0, 200)) : null),
+        h("td.small.muted", f.version),
+        h("td", h("div.acts",
+          h("button.small" + (running ? "" : ".primary"), { type: "button", onclick: e => act(e.target, () => POST(url + "/deploy", { restart: running }), running ? "Redeployed" : "Deployed").then(refresh) }, running ? "Redeploy" : "Deploy"),
+          running ? h("button.small.danger", { type: "button", onclick: e => act(e.target, () => POST(url + "/stop", { savepoint: true }), "Stopped with a savepoint").then(refresh) }, "Stop") : null)));
+    }))));
+}
+
+function renderColumns() {
+  pane("columns").replaceChildren(h("table.t", h("thead", h("tr", h("th", "Column"), h("th", "Type"), h("th", "Role"), h("th", "Written by"), h("th", "Description"))),
+    h("tbody",
+      h("tr", h("td.mono", st.key_column), h("td.mono", st.key_type), h("td", h("span.tag.key", "key")), h("td.small.muted", "every job"), h("td.small.muted", "Primary key, the lookup key")),
+      st.columns.map(c => h("tr", { style: c.deprecated ? { opacity: .5 } : null },
+        h("td.mono", c.name, c.deprecated ? h("span.tag", { style: { marginLeft: "6px" } }, "deprecated") : null), h("td.mono", c.type),
+        h("td", h("span.tag." + (c.role === "dimension" ? "dim" : "feat"), c.role)),
+        h("td.small", c.owner_feature ? h("a", { href: `/stores/${enc(NAME)}/features/${enc(c.owner_feature)}` }, c.owner_feature) : h("span.muted", "declared")),
+        h("td.small.muted", c.description || ""))),
+      h("tr", h("td.mono", "last_updated_at"), h("td.mono", "TIMESTAMP(3)"), h("td", h("span.tag", "meta")), h("td.small.muted", "every job"), h("td.small.muted", "Time of the latest update (event or processing time, per feature)")))),
+    h("p.small.muted", "Fluss cannot drop a column: a removed feature's columns stay in the table, marked deprecated, and are no longer written."));
+}
+
+function renderLookup() {
+  if (pane("lookup").childElementCount) return;
+  const input = h("input", { placeholder: `${st.key_column}`, "aria-label": "Key" }), out = h("div", { style: { marginTop: "12px" } });
+  const go = async () => {
+    const k = input.value.trim(); if (!k) return;
+    out.replaceChildren(h("div.muted.small", "Looking up…"));
+    try {
+      const r = await fetch(`/api/fl/lookup/${enc(NAME)}/${enc(k)}`), j = await r.json().catch(() => ({}));
+      if (r.status === 404) return out.replaceChildren(h("div.muted", j.error || "No row for this key yet."));
+      if (!r.ok) throw new Error(j.error || r.statusText);
+      out.replaceChildren(h("pre.code", JSON.stringify(j, null, 2)));
+    } catch (e) { out.replaceChildren(h("div.error", e.message)); }
+  };
+  input.onkeydown = e => { if (e.key === "Enter") go(); };
+  Diagram_cfg().then(cfg => {
+    const api = (cfg.featureApi || "http://localhost:9052").replace("localhost", location.hostname);
+    pane("lookup").replaceChildren(
+      h("p.small", "Served by the feature lookup API, straight from the Fluss table: ", h("code", `GET ${api}/v1/stores/${NAME}/<${st.key_column}>`),
+        " and ", h("code", `POST ${api}/v1/stores/${NAME}/lookup {"keys": [...]}`), "."),
+      h("div.lookup", input, h("button.primary", { type: "button", onclick: go }, "Look up")), out);
+  });
+}
+const Diagram_cfg = () => FLDiagram.config();
+
+async function loadDdl() {
+  try { const r = await GET(base + "/ddl"); pane("ddl").replaceChildren(sqlBlock(r.ddl), h("p.small.muted", "Created (and extended with ALTER TABLE … ADD when a feature adds a column) by the app on deploy.")); }
+  catch (e) { pane("ddl").replaceChildren(h("div.error", e.message)); }
+}
+
+function refresh() { load(); diagram.load(); }
+$("deployStore").onclick = e => act(e.target, async () => {
+  await POST(`${base}/ensure`);
+  const errs = [];
+  for (const f of st.features) {
+    if (f.status.state === "RUNNING") continue;
+    try { await POST(`${base}/features/${enc(f.name)}/deploy`, {}); } catch (err) { errs.push(`${f.name}: ${err.message}`); }
+  }
+  if (errs.length) throw new Error(errs.join("\n"));
+}, "Every feature deployed").finally(refresh);
+$("delStore").onclick = async e => {
+  if (st.features.length) { toast("Delete its features first (each feature page has Delete): their jobs write to this table.", "warn"); return; }
+  if (!confirm(`Delete the store ${NAME} from the registry? The Fluss table ${st.table} is kept.`)) return;
+  await act(e.target, () => DEL(base)); location.href = "/stores";
+};
+load(); diagram.load();
+</script>
+</body>
+</html>

@@ -10,6 +10,9 @@
 # shipped to YARN with -t and put on the gateway's classpath:
 #   flink-sql-connector-postgres-cdc   (players / player_wallets CDC, 04_)
 #   flink-connector-jdbc + postgresql  (risk_score_log sink, 06_)
+#   flink-sql-connector-mysql-cdc + mysql-connector-j   (MySQL CDC sources of the app)
+#   flink-sql-avro-confluent-registry  (Kafka Avro sources, against Schema Registry's
+#                                       Confluent-compatible API)
 #
 # The JobManager REST endpoint is pinned to port $FLINK_REST_PORT (rest.bind-port), so the
 # Flink UI link, the SQL editor and install.sh keep working after a YARN restart.
@@ -23,6 +26,11 @@ JARS=(
   "org/apache/flink/flink-sql-connector-postgres-cdc/3.2.1/flink-sql-connector-postgres-cdc-3.2.1.jar"
   "org/apache/flink/flink-connector-jdbc/3.4.0-1.20/flink-connector-jdbc-3.4.0-1.20.jar"
   "org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar"
+  # MySQL CDC: since Flink CDC 3.1 the SQL connector no longer bundles the MySQL driver.
+  "org/apache/flink/flink-sql-connector-mysql-cdc/3.2.1/flink-sql-connector-mysql-cdc-3.2.1.jar"
+  "com/mysql/mysql-connector-j/8.4.0/mysql-connector-j-8.4.0.jar"
+  # Kafka Avro sources ('format' = 'avro-confluent').
+  "org/apache/flink/flink-sql-avro-confluent-registry/1.20.1/flink-sql-avro-confluent-registry-1.20.1.jar"
   # Fluss 1.0's Iceberg integration (union reads, job E) calls Avro 1.12 APIs, but the
   # Flink parcel's lib/avro-1.11.5.jar comes first on the classpath ("NoSuchMethodError
   # LogicalTypes.timestampNanos"). Shipped jars sort ahead of lib/, so 1.12 wins.
@@ -55,14 +63,15 @@ prepare() {
   cat >> "$CONF/flink-conf.yaml" <<EOF
 # feature-lake-session
 jobmanager.memory.process.size: 2g
-taskmanager.memory.process.size: 6g
+taskmanager.memory.process.size: 8g
 taskmanager.memory.managed.fraction: 0.1
 # Batch queries in the editor (07: lake reads, training sets) need a 64 MB batch-shuffle
 # buffer pool from framework off-heap memory; the default 128 MB is already taken by the
 # streaming jobs' clients ("Can't allocate enough direct buffer for batch shuffle").
 taskmanager.memory.framework.off-heap.size: 384m
-# 8 jobs at parallelism 1 in complete mode (6 in simple), plus room for ad-hoc queries.
-taskmanager.numberOfTaskSlots: 12
+# One slot per job at parallelism 1: the demo seed runs 10 in complete mode (3 ingest jobs,
+# 5 features, 2 scoring jobs), plus room for features the admin adds and ad-hoc queries.
+taskmanager.numberOfTaskSlots: 16
 # YARN gives a container one vcore per slot by default; the node has 8. Streaming jobs at
 # parallelism 1 mostly wait on Kafka and Fluss, so the slots share 2 cores.
 yarn.containers.vcores: 2
@@ -77,6 +86,9 @@ execution.checkpointing.interval: 60s
 state.backend.type: hashmap
 state.checkpoints.dir: hdfs:///feature-lake/checkpoints
 state.savepoints.dir: hdfs:///feature-lake/savepoints
+# Keep each job's last checkpoint when it is cancelled or the session dies: the app
+# (featurelake/engine.py) records it and redeploys the job from it.
+execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
 restart-strategy.type: exponential-delay
 restart-strategy.exponential-delay.initial-backoff: 10s
 restart-strategy.exponential-delay.max-backoff: 2min
