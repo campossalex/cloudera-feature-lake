@@ -115,19 +115,17 @@ async function act(btn, fn, okMsg) {
   finally { if (btn) { btn.disabled = false; btn.textContent = was; } }
 }
 
-const LOGO = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M3 8c3-3 6 3 9 0s6 3 9 0M3 13c3-3 6 3 9 0s6 3 9 0"/><path d="M6 18h12" opacity=".55"/></svg>`;
+// The top bar and sidebar of every app page (shell.js, CyberLake's layout).
+// crumbs: [[label, href], ..., "current"].
+function appHeader(active, crumbs = []) { appShell(active, crumbs); }
 
-// The header of every app page. crumbs: [[label, href], ..., "current"].
-function appHeader(active, crumbs = []) {
-  const top = h("header", { id: "top" });
-  const brand = h("a.brand", { href: "/stores" }); brand.innerHTML = LOGO; brand.append("Feature Lake");
-  const nav = h("nav", [["stores", "Feature stores", "/stores"], ["sources", "Sources", "/sources"],
-                        ["pipeline", "Diagram", "/pipeline"], ["editor", "SQL editor", "/"]]
-    .map(([k, label, href]) => h("a" + (k === active ? ".on" : ""), { href }, label)));
-  const cr = h("div.crumbs", crumbs.map((c, i) => [i ? " / " : "", Array.isArray(c) ? h("a", { href: c[1] }, c[0]) : h("b", c)]));
-  top.append(brand, nav, cr, h("div.spacer"), h("button", { id: "theme", type: "button" }));
-  document.body.prepend(top);
+// "?new=1" (the sidebar's "+ New" menu) opens a page's create form once, then leaves the URL.
+function takeNewParam() {
+  const p = new URLSearchParams(location.search);
+  if (!p.has("new")) return false;
+  p.delete("new");
+  history.replaceState(null, "", location.pathname + (p.toString() ? "?" + p : ""));
+  return true;
 }
 
 // An ⓘ icon whose tooltip shows `content` (text or nodes) on hover and keyboard focus;

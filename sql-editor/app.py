@@ -274,9 +274,27 @@ def pipeline_page():
     return page("pipeline.html")
 
 
+# The sidebar's Components links (shell.js): ports only, the browser adds its own host
+# name (the node's FQDN is not what a browser outside the VPC reaches).
+COMPONENTS = [
+    ("Flink Web UI", "FLINK_REST_PORT", 18081, "/", "flink", "Running jobs, checkpoints, exceptions"),
+    ("Grafana", "GRAFANA_PORT", 3000, "/", "chart", "Feature freshness, scores and job metrics"),
+    ("Lookup API", "FEATURE_API_PORT", 9052, "/", "api", "GET /v1/stores/<store>/<key>"),
+    ("Outlier generator", "OUTLIERS_PORT", 9050, "/", "bolt", "Fire BOT, GEO and SPIKE players"),
+    ("Inference API", "INFERENCE_PORT", 9051, "/ui", "score", "Live risk scores of the betting demo"),
+    ("Homepage", "HOMEPAGE_PORT", 8000, "/", "home", "Every URL of the demo"),
+    ("Cloudera Manager", "CM_PORT", 7180, "/", "cloudera", "The cluster: services, roles, configuration"),
+    ("Hue", "HUE_PORT", 8888, "/", "db", "Impala and Hive SQL over the Iceberg tables"),
+    ("SMM", "SMM_PORT", 9991, "/", "kafka", "Streams Messaging Manager: Kafka topics and messages"),
+    ("YARN", "YARN_RM_PORT", 8088, "/cluster", "yarn", "The session and the tiering service"),
+]
+
+
 @app.get("/api/config")
 def config():
-    return jsonify({"preloadDdl": PRELOAD_DDL, "lakehouse": LAKEHOUSE, "tiering": LAKEHOUSE})
+    links = [{"title": t, "port": int(os.environ.get(env) or port), "path": path, "icon": icon, "desc": desc}
+             for t, env, port, path, icon, desc in COMPONENTS]
+    return jsonify({"preloadDdl": PRELOAD_DDL, "lakehouse": LAKEHOUSE, "tiering": LAKEHOUSE, "links": links})
 
 
 @app.post("/api/session")

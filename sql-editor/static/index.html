@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Flink SQL Editor</title>
+<title>SQL editor · FeatureLake</title>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/sql/sql.min.js"></script>
@@ -11,7 +11,9 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/display/placeholder.min.js"></script>
 <link rel="stylesheet" href="/static/common.css">
 <link rel="stylesheet" href="/static/catalog.css">
+<link rel="stylesheet" href="/static/shell.css">
 <script src="/static/common.js"></script>
+<script src="/static/shell.js"></script>
 <script src="/static/catalog.js"></script>
 <script>
   // Before the stylesheet, so a saved choice applies on first paint instead of flashing
@@ -189,11 +191,9 @@
   <h1>Flink SQL Editor</h1>
   <span id="status">connecting…</span>
   <span class="spacer"></span>
-  <a href="/stores" title="Sources, feature stores and features: the wizard, SQL mode, deploy and the live diagrams">Feature stores →</a>
   <label title="Run flink_sql/01_sources_and_catalogs.sql into the new session, like sql-client.sh --init">
     <input type="checkbox" id="ddl"> preload DDL</label>
   <button id="newSession">New session</button>
-  <button id="theme" type="button"></button>
 </header>
 <div id="layout">
 <main>
@@ -230,6 +230,9 @@
 </dialog>
 </main>
 </div>
+<script>
+appShell("editor");
+</script>
 <script>
 const MAX_ROWS = 1000;
 let session = null, busy = false, stopRequested = false, current = null;

@@ -13,11 +13,13 @@
 </script>
 <link rel="stylesheet" href="/static/common.css">
 <link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/shell.css">
 <link rel="stylesheet" href="/static/diagram.css">
 <script src="/static/common.js"></script>
+<script src="/static/shell.js"></script>
 <script src="/static/app.js"></script>
 <script src="/static/diagram.js"></script>
-<title>Feature stores · Feature Lake</title>
+<title>Feature stores · FeatureLake</title>
 <style>
   .store h3 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 8px; }
   .store .meta { color: var(--muted); font-size: 12.5px; margin: 2px 0 10px; font-family: var(--mono); }
@@ -180,6 +182,7 @@ $("importFile").onchange = async e => {
 };
 setView(view);
 load();
+if (takeNewParam()) openNew();
 setInterval(() => { if (!document.hidden && !$("dlg").open) load(); }, 10000);
 </script>
 </body>

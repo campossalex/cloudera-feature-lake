@@ -1,0 +1,106 @@
+/* The FeatureLake shell, in the CyberLake console's layout (cybersec-tk console/static/style.css):
+   a fixed top bar (Cloudera wordmark, the app's name, search, theme) and a sidebar of grouped
+   pages that collapses to icons. Loaded by every page, the SQL editor included, after
+   common.css (the colour tokens); built by shell.js. Classes are prefixed fl- so the pages'
+   own rules (header, .info, .toolbar…) never reach the shell. */
+:root { --top: 48px; --side: 216px; }
+:root[data-sidebar="collapsed"] { --side: 56px; }
+@media (max-width: 900px) { :root { --side: 56px; } }
+
+body.fl-shell { box-sizing: border-box; padding: var(--top) 0 0 var(--side); }
+.fl-shell .wicon { width: 16px; height: 16px; flex: none; }
+
+/* ── Top bar ── */
+.fl-top { position: fixed; inset: 0 0 auto 0; height: var(--top); z-index: 40; display: flex; align-items: center;
+          gap: 16px; padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+          font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+/* Cloudera's orange wordmark, a divider, the app's name; as wide as the sidebar, so the
+   search box starts where the page does. */
+.fl-brand { min-width: calc(var(--side) - 14px); flex: none; display: flex; align-items: center; gap: 10px;
+            color: var(--fg); white-space: nowrap; text-decoration: none; }
+.fl-brand:hover { text-decoration: none; }
+.fl-brand img { height: 15px; width: auto; display: block; }
+.fl-brand span { font-weight: 700; font-size: 15px; letter-spacing: .01em; padding-left: 10px;
+                 border-left: 1px solid var(--border); line-height: 20px; }
+.fl-search { position: relative; flex: 0 1 560px; display: flex; align-items: center; }
+.fl-search > .wicon { position: absolute; left: 10px; color: var(--muted); pointer-events: none; }
+.fl-search input { width: 100%; font: inherit; font-size: 13.5px; color: var(--fg); padding: 6px 60px 6px 32px;
+                   background: var(--bg); border: 1px solid var(--border); border-radius: 8px; }
+.fl-search input::placeholder { color: var(--muted); }
+.fl-search input::-webkit-search-cancel-button { display: none; }      /* it sits under the ⌘K hint */
+.fl-search input:focus-visible { outline: none; border-color: var(--accent);
+                                 box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+.fl-search kbd { position: absolute; right: 8px; font: 11px var(--mono); color: var(--muted); border: 1px solid var(--border);
+                 border-radius: 4px; padding: 1px 5px; pointer-events: none; }
+.fl-results { position: absolute; top: calc(100% + 6px); left: 0; right: 0; margin: 0; padding: 6px; list-style: none;
+              background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+              box-shadow: 0 12px 36px rgba(0,0,0,.28); max-height: 60vh; overflow: auto; }
+.fl-results[hidden] { display: none; }
+.fl-results li a { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 6px; color: var(--fg);
+                   text-decoration: none; font-size: 13.5px; }
+.fl-results li a:hover, .fl-results li[aria-selected="true"] a { background: var(--stmt-bg); text-decoration: none; }
+.fl-results li a small { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.fl-results li a .wicon { color: var(--muted); }
+.fl-results .none { padding: 8px 10px; color: var(--muted); font-size: 13px; }
+.fl-crumbs { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.fl-crumbs a { color: var(--muted); text-decoration: none; }
+.fl-crumbs a:hover { color: var(--accent); }
+.fl-crumbs b { color: var(--fg); font-weight: 600; }
+@media (max-width: 1100px) { .fl-crumbs { display: none; } }
+.fl-top #theme { margin-left: auto; flex: none; width: 32px; height: 32px; padding: 0; font-size: 16px; line-height: 1;
+                 display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+                 color: var(--fg); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; }
+
+/* ── Sidebar ── */
+.fl-side { position: fixed; top: var(--top); bottom: 0; left: 0; width: var(--side); z-index: 35; display: flex;
+           flex-direction: column; padding: 10px 8px; background: var(--panel); border-right: 1px solid var(--border);
+           overflow-y: auto; overflow-x: hidden; scrollbar-width: thin;
+           font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.fl-side nav { display: flex; flex-direction: column; gap: 1px; margin-top: 8px; }
+.fl-side .fl-sec { margin: 14px 10px 4px; font-size: 11px; font-weight: 600; letter-spacing: .04em;
+                   text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+.fl-side a, .fl-side .fl-collapse { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 6px;
+           color: var(--fg); font: inherit; font-size: 13px; white-space: nowrap; border: 0; background: none; width: 100%;
+           text-align: left; text-decoration: none; box-sizing: border-box; }
+.fl-side a .wicon, .fl-side .fl-collapse .wicon { color: var(--muted); }
+.fl-side a:hover, .fl-side .fl-collapse:hover { background: var(--stmt-bg); text-decoration: none; }
+.fl-side a.on { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); font-weight: 600; }
+.fl-side a.on .wicon { color: var(--accent); }
+.fl-side .fl-bottom { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--border); }
+.fl-side .fl-bottom a { font-size: 12.5px; padding: 4px 10px; }
+.fl-side .fl-collapse { margin-top: 6px; color: var(--muted); cursor: pointer; }
+:root[data-sidebar="collapsed"] .fl-side .fl-collapse .wicon { transform: scaleX(-1); }
+.fl-newwrap { position: relative; }
+.fl-side button.fl-new { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; padding: 7px 10px;
+                         font: inherit; font-weight: 600; font-size: 13.5px; border-radius: 8px; cursor: pointer;
+                         background: var(--accent); border: 1px solid var(--accent); color: var(--accent-fg); }
+.fl-side button.fl-new:hover { background: color-mix(in srgb, var(--accent) 88%, #000); }
+.fl-side button.fl-new .wicon { color: inherit; }
+/* Collapsed (or narrow): icons only; the section names go. */
+:root[data-sidebar="collapsed"] .fl-side :is(nav, .fl-bottom, .fl-new, .fl-collapse) span,
+:root[data-sidebar="collapsed"] .fl-side .fl-sec { display: none; }
+:root[data-sidebar="collapsed"] .fl-side nav .fl-sec + a { margin-top: 10px; }
+:root[data-sidebar="collapsed"] .fl-side :is(nav, .fl-bottom) a,
+:root[data-sidebar="collapsed"] .fl-side .fl-collapse { justify-content: center; padding: 8px 0; }
+@media (max-width: 900px) {
+  .fl-side :is(nav, .fl-bottom, .fl-new) span, .fl-side .fl-sec { display: none; }
+  .fl-side :is(nav, .fl-bottom) a { justify-content: center; padding: 8px 0; }
+  .fl-side .fl-collapse { display: none; }
+  .fl-brand span { display: none; }
+}
+
+/* "+ New" menu. Fixed, not absolute: the sidebar scrolls and clips what overflows it. */
+.fl-menu { position: fixed; left: 8px; top: calc(var(--top) + 52px); z-index: 50; width: 320px;
+           padding: 6px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+           box-shadow: 0 12px 36px rgba(0,0,0,.28); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.fl-menu[hidden] { display: none; }
+.fl-menu a { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 6px; width: 100%;
+             color: var(--fg); text-decoration: none; font-size: 13px; outline: none; box-sizing: border-box; }
+.fl-menu a:hover, .fl-menu a:focus-visible { background: var(--stmt-bg); text-decoration: none; }
+.fl-menu a:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+.fl-menu .wicon { width: 20px; height: 20px; color: var(--muted); }
+.fl-menu b { display: block; font-weight: 600; }
+.fl-menu small { display: block; color: var(--muted); font-size: 12px; line-height: 1.35; }
+.fl-menu .fl-sub { margin: 4px 10px 2px 42px; font-size: 11px; font-weight: 600; letter-spacing: .04em;
+                   text-transform: uppercase; color: var(--muted); }
+.fl-menu a.fl-indent { padding-left: 42px; }
