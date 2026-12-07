@@ -193,7 +193,7 @@ class Engine:
                 name, version = sqlgen.job_name(feature), feature["version"]
                 for s in sqlgen.feature_sources(feature):
                     src = self.reg.source(s)
-                    if sqlgen.is_materialized(src):
+                    if sqlgen.is_materialized(src) and not sqlgen.reads_direct(feature, src):
                         self.ensure_materialized(s)
                 self.ensure_store(store_name)
                 script = self.feature_script(store_name, fname, feature)

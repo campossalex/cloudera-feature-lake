@@ -92,6 +92,10 @@
               <label class="f" id="aliasBox"><span>Alias</span><input id="wAlias" value="s" pattern="[A-Za-z_][A-Za-z0-9_]*"></label>
             </div>
             <div id="srcInfo" class="hint"></div>
+            <div id="wDirectBox" hidden style="margin-top:8px">
+              <label class="chk"><input type="checkbox" id="wDirect"> Read straight from Kafka</label>
+              <p class="hint" style="margin:2px 0 0">Skip the Fluss table this source is materialized into: one hop less, but no union read of its history. The job gets its own consumer group.</p>
+            </div>
             <div id="latestKey">
               <label class="f" style="margin-top:10px"><span>Key expression</span><input id="wKey" class="mono" placeholder="s.customer_id"><small>Becomes the store's key column.</small></label>
               <h3>Joins <span class="muted small">(optional; e.g. a CDC table with another)</span></h3>
@@ -135,6 +139,10 @@
               Or write a full script with your own <code>INSERT INTO ${STORE}</code>.</p>
             <textarea id="sql"></textarea>
             <label class="f" style="margin-top:10px"><span>Sources read</span><select id="xSources" multiple size="4"></select><small>Cmd/Ctrl-click for several.</small></label>
+            <div id="xDirectBox" hidden style="margin-top:8px">
+              <label class="chk"><input type="checkbox" id="xDirect"> Read <span id="xDirectList"></span> straight from Kafka</label>
+              <p class="hint" style="margin:2px 0 0">Skip their Fluss tables. <code>&lt;source&gt;_history</code> then replays the topic, not the Iceberg tier.</p>
+            </div>
           </fieldset>
           <fieldset>
             <legend>Output columns</legend>
@@ -218,6 +226,8 @@ function readForm() {
     f.sql = cm.getValue();
     f.sources = [...$("xSources").selectedOptions].map(o => o.value);
     f.outputs = readOuts($("xOutputs").tBodies[0], false);
+    const xd = $("xDirect").checked ? directable(f.sources) : [];
+    if (xd.length) f.spec = { direct: xd };
     return f;
   }
   const spec = { template: tpl, source: $("wSource").value };
@@ -235,13 +245,20 @@ function readForm() {
     spec.argument = $("aArg").value;
     spec.window = unitPair("aSize", "aUnit");
     spec.time = $("aTime").value;
-    if ($("aHist").checked) spec.history = true;
+    if ($("aHist").checked && !$("wDirect").checked) spec.history = true;
     spec.reset = $("rOn").checked ? { enabled: true, value: val($("rVal")) || "0", slide: unitPair("rSlide", "rSlideU"), size: unitPair("rSize", "rSizeU") } : { enabled: false };
     f.outputs = val($("aOut")) ? [{ name: val($("aOut")), type: $("aType").value, role: "feature" }] : [];
+  }
+  if ($("wDirect").checked) {
+    const d = directable([spec.source, ...(spec.joins || []).map(j => j.source)]);
+    if (d.length) spec.direct = d;
   }
   f.spec = spec;
   return f;
 }
+// Kafka sources materialized into Fluss: the ones a feature may read straight from the topic.
+const canDirect = n => sources[n]?.kind === "kafka" && !!sources[n]?.materialize;
+const directable = names => [...new Set(names.filter(canDirect))];
 
 function writeForm(f) {
   $("fName").value = f.name === "draft" ? "" : f.name || "";
@@ -252,6 +269,7 @@ function writeForm(f) {
   if (f.mode === "sql") {
     cm.setValue(f.sql || "");
     [...$("xSources").options].forEach(o => o.selected = (f.sources || []).includes(o.value));
+    $("xDirect").checked = !!(f.spec?.direct || []).length; xSourcesChanged();
     $("xOutputs").tBodies[0].replaceChildren(); (f.outputs || []).forEach(o => outRow($("xOutputs").tBodies[0], o, false));
     return;
   }
@@ -259,6 +277,7 @@ function writeForm(f) {
   setTpl(s.template || "window_agg", false);
   $("wSource").value = s.source || $("wSource").value;
   $("wFilter").value = s.filter || "";
+  $("wDirect").checked = !!(s.direct || []).length;
   if (s.template === "latest") {
     $("wAlias").value = s.alias || "s"; $("wKey").value = s.key || "";
     $("joins").tBodies[0].replaceChildren(); (s.joins || []).forEach(joinRow);
@@ -288,6 +307,7 @@ function setMode(m, notify = true) {
     const outs = readForm().outputs || [];
     $("xOutputs").tBodies[0].replaceChildren(); outs.forEach(o => outRow($("xOutputs").tBodies[0], o, false));
     const src = $("wSource").value; [...$("xSources").options].forEach(o => o.selected = o.value === src);
+    $("xDirect").checked = $("wDirect").checked; xSourcesChanged();
   }
   mode = m;
   document.querySelectorAll("[data-mode]").forEach(b => b.classList.toggle("on", b.dataset.mode === m));
@@ -314,10 +334,21 @@ function sourceChanged(notify = true) {
     s.watermark?.column ? ` · event time ${s.watermark.column}` : " · no event-time column",
     tpl === "window_agg" && !hasKey ? h("div.warnline", `The aggregate is keyed by ${storeDef.key_column}: this source has no such column.`) : null);
   argOptions();
-  $("aHist").disabled = !fl;
-  $("histWarn").textContent = !fl ? "Needs a source materialized into Fluss (or a Fluss table): the history lives there and in its Iceberg tier."
+  const direct = canDirect(s.name);
+  $("wDirectBox").hidden = !direct;
+  if (!direct) $("wDirect").checked = false;
+  const dOn = $("wDirect").checked;
+  if (dOn) $("aHist").checked = false;
+  $("aHist").disabled = !fl || dOn;
+  $("histWarn").textContent = dOn ? "Reading straight from Kafka: history needs the Fluss table (untick \"Read straight from Kafka\" to bootstrap)."
+    : !fl ? "Needs a source materialized into Fluss (or a Fluss table): the history lives there and in its Iceberg tier."
     : $("aHist").checked && !tiered && s.kind !== "fluss" ? "This source is not tiered: history goes back only as far as the Fluss retention." : "";
   if (notify) changed();
+}
+function xSourcesChanged() {
+  const d = directable([...$("xSources").selectedOptions].map(o => o.value));
+  $("xDirectBox").hidden = !d.length;
+  $("xDirectList").textContent = d.join(", ");
 }
 function argOptions() {
   const s = sources[$("wSource").value], cur = $("aArg").value;
@@ -407,6 +438,8 @@ $("aArg").onchange = () => { suggestType(); suggestOutName(); changed(); };
 $("aOut").addEventListener("input", () => $("aOut").dataset.touched = "1");
 $("aHist").onchange = () => { if ($("aHist").checked) { $("aTime").value = "event"; if ($("rOn").checked) { $("rVal").value = "NULL"; $("rSlide").value = 1; $("rSlideU").value = "HOUR"; } } sourceChanged(); };
 $("rOn").addEventListener("change", resetVisibility);
+$("wDirect").addEventListener("change", () => sourceChanged());
+$("xSources").addEventListener("change", xSourcesChanged);
 $("addOut").onclick = () => { outRow($("outputs").tBodies[0], {}, true); };
 $("addXOut").onclick = () => { outRow($("xOutputs").tBodies[0], {}, false); };
 $("addJoin").onclick = () => { joinRow(); };

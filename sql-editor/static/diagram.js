@@ -116,6 +116,40 @@ const FLDiagram = (() => {
     return byId;
   }
 
+  // ── view filters ──────────────────────────────────────────────────────────
+  // hideLake: no Iceberg twins (and no tiering / lake-history edges).
+  // storageOnly: no Flink jobs; each job's inputs connect straight to its outputs, and
+  // the new edge keeps the job's name, so it still lights up and shows records/s.
+  function filterGraph(g, { hideLake, storageOnly }) {
+    let nodes = g.nodes, edges = g.edges;
+    if (hideLake) {
+      const gone = new Set(nodes.filter(n => n.type === "lake").map(n => n.id));
+      nodes = nodes.filter(n => !gone.has(n.id));
+      edges = edges.filter(e => !gone.has(e.from) && !gone.has(e.to));
+    }
+    if (storageOnly) {
+      const proc = new Set(nodes.filter(n => n.type === "job" || n.type === "others").map(n => n.id));
+      const kept = edges.filter(e => !proc.has(e.from) && !proc.has(e.to));
+      const seen = new Set(kept.map(e => `${e.from}>${e.to}>${e.job || ""}`));
+      for (const id of proc) {
+        const ins = edges.filter(e => e.to === id && !proc.has(e.from));
+        const outs = edges.filter(e => e.from === id && !proc.has(e.to));
+        for (const i of ins) for (const o of outs) {
+          const key = `${i.from}>${o.to}>${o.job || i.job || ""}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          kept.push({ from: i.from, to: o.to, job: o.job || i.job, columns: o.columns, label: i.label,
+                      kind: i.kind === "data" ? o.kind : i.kind, via: id });
+        }
+      }
+      nodes = nodes.filter(n => !proc.has(n.id));
+      edges = kept;
+    }
+    return { ...g, nodes, edges };
+  }
+  const VIEW_KEY = "featureLake.diagramView";
+  const loadView = () => { try { return JSON.parse(localStorage.getItem(VIEW_KEY)) || {}; } catch { return {}; } };
+
   // ── the component ─────────────────────────────────────────────────────────
   class Diagram {
     constructor(el, opts = {}) {
@@ -126,7 +160,21 @@ const FLDiagram = (() => {
       this.svg = svgEl("svg", { preserveAspectRatio: "xMidYMid meet", role: "img", "aria-label": "Data-flow diagram" });
       this.msg = h("div.fld-msg", "Loading…");
       this.banner = h("div.banner.err.fld-banner", { hidden: true });
+      this.viewOpts = { hideLake: false, storageOnly: false, ...loadView() };
+      const toggle = (key, label, title) => {
+        const b = h("button.fld-tog", { type: "button", title, "aria-pressed": String(!!this.viewOpts[key]) }, label);
+        b.onclick = () => {
+          this.viewOpts[key] = !this.viewOpts[key];
+          b.setAttribute("aria-pressed", String(this.viewOpts[key]));
+          try { localStorage.setItem(VIEW_KEY, JSON.stringify(this.viewOpts)); } catch {}
+          if (this.raw) this.setGraph(this.raw);
+        };
+        return b;
+      };
       const tools = h("div.fld-tools",
+        h("div.fld-view", { role: "group", "aria-label": "What to show" },
+          toggle("hideLake", "Hide Iceberg", "Hide the Iceberg tables that tiering copies the Fluss tables to"),
+          toggle("storageOnly", "Storage only", "Show only where data lives (sources, Fluss tables, Iceberg, the store): Flink jobs become edges")),
         h("button", { type: "button", title: "Zoom in", onclick: () => this.zoom(0.8) }, "+"),
         h("button", { type: "button", title: "Zoom out", onclick: () => this.zoom(1.25) }, "−"),
         h("button", { type: "button", title: "Fit to the window", onclick: () => this.fit() }, "⤢"));
@@ -167,11 +215,14 @@ const FLDiagram = (() => {
       } finally { this.inflight = false; }
     }
 
-    setGraph(g) {
+    setGraph(raw) {
+      this.raw = raw;                               // everything; the status lookups use it
+      const g = filterGraph(raw, this.viewOpts);    // what is drawn
       const sig = g.nodes.map(n => n.id).sort().join("|");
       const refit = sig !== this.sig || !this.view;
       this.sig = sig;
       this.graph = g;
+      if (this.selected && !g.nodes.some(n => n.id === this.selected)) this.clearSelection();
       this.byId = layout(g);
       this.draw();
       this.msg.hidden = g.nodes.length > 0;
@@ -306,8 +357,9 @@ const FLDiagram = (() => {
     applyStatus(st) {
       this.status = st;
       if (!this.graph) return;
-      const byJob = new Map();
-      for (const n of this.graph.nodes) if (n.type === "job") byJob.set(n.job_name, st.jobs?.[n.id]);
+      // Job states come from every job node, drawn or not (storage-only hides them).
+      const byJob = new Map(), all = this.raw.nodes;
+      for (const n of all) if (n.type === "job") byJob.set(n.job_name, st.jobs?.[n.id]);
       const setState = (el, s) => { el.classList.remove("s-running", "s-starting", "s-failed", "s-stopped", "s-none"); el.classList.add("s-" + s); };
       for (const n of this.graph.nodes) {
         const el = this.nodeEls.get(n.id); if (!el) continue;
@@ -332,11 +384,12 @@ const FLDiagram = (() => {
             if (met) met.textContent = !t ? "" : !t.exists ? "topic not found" : t.per_s === null || t.per_s === undefined ? `${(t.messages || 0).toLocaleString()} msgs` : `${fmtRate(t.per_s)} msgs · ${(t.messages || 0).toLocaleString()} total`;
           } else if (met) met.textContent = n.columns ? `${n.columns} columns` : "";
         } else if (n.type === "table") {
-          const js = byJob.get(this.graph.nodes.find(x => x.id === "ingest:" + n.ref)?.job_name);
+          const js = byJob.get(all.find(x => x.id === "ingest:" + n.ref)?.job_name);
           setState(el, stateClass(js?.state));
           if (met) met.textContent = js ? "ingest " + stateLabel(js.state) : "";
         } else if (n.type === "store") {
-          const ins = this.graph.edges.filter(e => e.to === n.id && e.job).map(e => byJob.get(e.job));
+          // one per job: storage-only can give a job two edges in (Fluss table and its lake twin)
+          const ins = [...new Set(this.graph.edges.filter(e => e.to === n.id && e.job).map(e => e.job))].map(j => byJob.get(j));
           const run = ins.filter(j => j?.state === "RUNNING").length, fail = ins.filter(j => stateClass(j?.state) === "failed").length;
           setState(el, !ins.length ? "none" : fail ? "failed" : run === ins.length ? "running" : run ? "starting" : "stopped");
           // light up the columns whose writer runs

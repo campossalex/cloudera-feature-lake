@@ -59,15 +59,19 @@ def build(reg, store_names=None, focus=None):
             nodes[id_] = {"id": id_, **kw}
         return nodes[id_]
 
-    def add_source(name):
+    def add_source(name, direct=False):
+        """The node a feature reads: the source itself (read directly, or not materialized),
+        or its Fluss table (with the ingest job, and the Iceberg twin when tiered)."""
         s = sources[name]
         sid = f"src:{name}"
         node(sid, type="source", layer=0, label=name, sublabel=_source_label(s), kind=s["kind"],
              icon=SOURCE_ICON.get(s["kind"]), format=s.get("format"), ref=name,
              columns=len(s.get("columns") or []))
-        if sqlgen.is_materialized(s):
+        if sqlgen.is_materialized(s) and not direct:
             m = s["materialize"]
             jid, tid = f"ingest:{name}", f"table:{name}"
+            if tid in nodes:              # another feature reads it too: drawn already
+                return tid
             node(jid, type="job", subtype="ingest", layer=1, label="ingest", sublabel="→ Fluss",
                  job_name=sqlgen.ingest_job_name(s), ref=name)
             node(tid, type="table", layer=2, label=m.get("table") or name, sublabel=f"fluss.{m['database']}",
@@ -114,9 +118,10 @@ def build(reg, store_names=None, focus=None):
             for sname in sqlgen.feature_sources(f):
                 if sname not in sources:
                     continue
-                read_from = add_source(sname)
+                direct = sqlgen.reads_direct(f, sources[sname])
+                read_from = add_source(sname, direct)
                 spec = f.get("spec") or {}
-                label = "union read" if spec.get("history") and spec.get("source") == sname else None
+                label = "direct" if direct else "union read" if spec.get("history") and spec.get("source") == sname else None
                 edges.append({"from": read_from, "to": fid, "kind": "data", "job": jname, "label": label})
                 if label and f"lake:{sname}" in nodes:
                     edges.append({"from": f"lake:{sname}", "to": fid, "kind": "history", "job": jname})

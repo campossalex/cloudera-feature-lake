@@ -117,6 +117,41 @@ class Generation(unittest.TestCase):
         self.assertIn("FROM src_bets /*+ OPTIONS('scan.startup.mode' = 'latest-offset') */", script)
         self.assertIn("'properties.group.id'          = 'feature-lake.fl-player_feature_store-bets_last_10min'", script)
 
+    def test_direct_read_of_materialized_kafka(self):
+        # bets stays materialized into Fluss; this feature opts out and reads the topic itself.
+        f = copy.deepcopy(self.features["bets_last_10min"])
+        f["spec"]["direct"] = ["bets"]
+        script = sqlgen.feature_script(self.store, f, self.sources, ENV)
+        self.assertIn("CREATE TEMPORARY TABLE src_bets", script)
+        self.assertIn("FROM src_bets /*+ OPTIONS('scan.startup.mode' = 'latest-offset') */", script)
+        self.assertIn("'properties.group.id'          = 'feature-lake.fl-player_feature_store-bets_last_10min'", script)
+        self.assertNotIn("fluss.betting.bets ", script)
+        self.assertNotIn("FROM fluss.betting.bets", script)
+        # Without the choice it reads the Fluss table.
+        plain = sqlgen.feature_script(self.store, self.features["bets_last_10min"], self.sources, ENV)
+        self.assertNotIn("src_bets", plain)
+
+    def test_direct_ignored_for_non_kafka(self):
+        f = copy.deepcopy(self.features["bets_last_10min"])
+        f["spec"]["direct"] = ["players"]
+        self.assertFalse(sqlgen.reads_direct(f, self.sources["players"]))
+
+    def test_history_and_direct_conflict(self):
+        f = copy.deepcopy(self.features["avg_stake_7d"])
+        f["spec"]["direct"] = ["bets"]
+        with self.assertRaises(sqlgen.DefinitionError):
+            sqlgen.feature_script(self.store, f, self.sources, ENV)
+
+    def test_expert_direct(self):
+        f = {"store": "player_feature_store", "name": "x", "mode": "sql", "sources": ["bets"],
+             "spec": {"direct": ["bets"]}, "outputs": [{"name": "x", "type": "BIGINT"}],
+             "sql": "SELECT player_id, COUNT(*) AS x FROM bets_live GROUP BY player_id"}
+        script = sqlgen.feature_script(self.store, f, self.sources, ENV)
+        self.assertIn("CREATE TEMPORARY TABLE src_bets", script)
+        # _history replays the topic (its retention), not the Fluss table and its Iceberg tier.
+        self.assertIn("CREATE TEMPORARY VIEW bets_history AS\nSELECT *, PROCTIME() AS proc_time\nFROM src_bets /*+ OPTIONS('scan.startup.mode' = 'earliest-offset') */;", script)
+        self.assertNotIn("FROM fluss.betting.bets", script)
+
     def test_history_needs_fluss(self):
         src = copy.deepcopy(self.sources)
         src["bets"]["materialize"] = None

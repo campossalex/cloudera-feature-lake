@@ -9,7 +9,7 @@ Definitions are plain dicts, as the registry (registry.py) stores them:
             materialize: None | {database, table, tiering, freshness, buckets, bucket_key}}
   store    {name, database, key_column, key_type, buckets, tiering, freshness}
   columns  [{name, type, role: dimension|feature, owner_feature, deprecated}]
-  feature  {store, name, mode: wizard|sql, spec: {...}, sql: str,
+  feature  {store, name, mode: wizard|sql, spec: {..., direct: [source names]?}, sql: str,
             outputs: [{name, type, role}], sources: [source names],
             last_updated: event|processing|none}
 
@@ -29,6 +29,8 @@ How a feature becomes a Flink job (one job per feature, named job_name()):
 A source can be materialized into a Fluss table (an ingest job per source, like the
 original 03_ingest_to_fluss.sql); features then read the Fluss table instead of Kafka or
 the database, and the table can be tiered to Iceberg for history and union reads.
+A feature can still read a materialized Kafka source straight from its topic (spec.direct:
+one hop less, no union read): its job gets its own src_<name> table and consumer group.
 """
 import re
 import zlib
@@ -119,9 +121,21 @@ def fluss_table(source):
     return None
 
 
-def relation(source):
-    """What a feature job reads for this source: its Fluss table, or the temporary table."""
-    return fluss_table(source) or temp_table(source)
+def relation(source, direct=False):
+    """What a feature job reads for this source: its Fluss table, or the temporary table
+    (always the temporary table when the feature reads the source directly)."""
+    return temp_table(source) if direct else fluss_table(source) or temp_table(source)
+
+
+def can_read_direct(source):
+    """A Kafka source materialized into Fluss: a feature may read the topic instead."""
+    return source["kind"] == "kafka" and is_materialized(source)
+
+
+def reads_direct(feature, source):
+    """Whether this feature reads this source from Kafka rather than its Fluss table
+    (spec.direct; ignored for any source that is not a materialized Kafka topic)."""
+    return can_read_direct(source) and source["name"] in ((feature.get("spec") or {}).get("direct") or [])
 
 
 def event_time_column(source):
@@ -231,25 +245,33 @@ def source_ddl(source, consumer, env):
             f"{with_clause(source_options(source, consumer, env))};\n")
 
 
-def startup_hint(source, live):
+def startup_hint(source, live, direct=False):
     """Read from now on (live) or from the start (history). A Fluss table without a hint
     is a union read when tiered: the Iceberg history, then the Fluss log."""
-    if fluss_table(source):
+    if fluss_table(source) and not direct:
         return hint({"scan.startup.mode": "latest"}) if live else ""
     if source["kind"] == "kafka":
         return hint({"scan.startup.mode": "latest-offset" if live else "earliest-offset"})
     return ""   # CDC: always a snapshot, then the changes
 
 
-def source_views(source):
+def source_views(source, direct=False):
     """<name>_live and <name>_history: what wizard templates and expert SQL read."""
-    name, rel = source["name"], relation(source)
+    name, rel = source["name"], relation(source, direct)
     out = (f"CREATE TEMPORARY VIEW {name}_live AS\n"
-           f"SELECT *, PROCTIME() AS proc_time\nFROM {rel}{startup_hint(source, True)};\n")
+           f"SELECT *, PROCTIME() AS proc_time\nFROM {rel}{startup_hint(source, True, direct)};\n")
     if not source["kind"].startswith("cdc_") or is_materialized(source):
         out += (f"\nCREATE TEMPORARY VIEW {name}_history AS\n"
-                f"SELECT *, PROCTIME() AS proc_time\nFROM {rel}{startup_hint(source, False)};\n")
+                f"SELECT *, PROCTIME() AS proc_time\nFROM {rel}{startup_hint(source, False, direct)};\n")
     return out
+
+
+def source_setup(feature, source, consumer, env):
+    """What a feature's job (or its preview) runs for one source it reads: the Kafka/CDC
+    table unless it reads a Fluss table, then the _live/_history views."""
+    direct = reads_direct(feature, source)
+    ddl = source_ddl(source, consumer, env) if direct or not fluss_table(source) else ""
+    return (ddl + "\n" if ddl else "") + source_views(source, direct)
 
 
 def materialized_ddl(source):
@@ -357,11 +379,11 @@ def wizard_latest(store, feature, sources):
     lu = last_updated_expr(feature, main, alias)
     if lu:
         lines.append((lu, LAST_UPDATED))
-    sql = _select(lines) + f"\nFROM {relation(main)} AS {alias}"
+    sql = _select(lines) + f"\nFROM {relation(main, reads_direct(feature, main))} AS {alias}"
     for j in spec.get("joins") or []:
         js = sources[j["source"]]
         jtype = {"inner": "JOIN", "left": "LEFT JOIN"}.get(j.get("type", "inner"), "JOIN")
-        sql += f"\n{jtype} {relation(js)} AS {check_ident(j['alias'], 'alias')} ON {j['on']}"
+        sql += f"\n{jtype} {relation(js, reads_direct(feature, js))} AS {check_ident(j['alias'], 'alias')} ON {j['on']}"
     if spec.get("filter"):
         sql += f"\nWHERE {spec['filter']}"
     return [insert_into(store, feature, sql)]
@@ -403,6 +425,9 @@ def wizard_window_agg(store, feature, sources, views):
     if history and not fluss_table(src):
         raise DefinitionError("history = true reads the source from its start: materialize it into Fluss "
                               "(with tiering for more than the Fluss retention) or register a Fluss table")
+    if history and reads_direct(feature, src):
+        raise DefinitionError(f"history = true needs the Fluss table of {src['name']} (its Iceberg tier): "
+                              f"read it from Fluss, not straight from Kafka")
     rel = f"{src['name']}_{'history' if history else 'live'}"
     if spec.get("filter"):
         fv = f"{feature['name']}_events"
@@ -521,9 +546,9 @@ def feature_script(store, feature, sources, env):
              session_prelude(env)]
     for n in used:
         src = sources[n]
-        ddl = source_ddl(src, name, env) if not fluss_table(src) else ""
-        parts.append(f"-- source {n} ({src['kind']}{', ' + src['format'] if src.get('format') else ''})\n"
-                     + (ddl + "\n" if ddl else "") + source_views(src))
+        how = ", straight from Kafka" if reads_direct(feature, src) else ""
+        parts.append(f"-- source {n} ({src['kind']}{', ' + src['format'] if src.get('format') else ''}{how})\n"
+                     + source_setup(feature, src, name, env))
     parts += views
     parts.append(f"SET 'pipeline.name' = {lit(name)};\n")
     parts.append(statement_set(inserts))
@@ -554,9 +579,6 @@ def preview_query(store, feature, sources, env, limit=50):
     setup = [session_prelude(env)]
     name = job_name(feature) + "-preview"
     for n in feature_sources(feature):
-        src = sources[n]
-        if not fluss_table(src):
-            setup.append(source_ddl(src, name, env))
-        setup.append(source_views(src))
+        setup.append(source_setup(feature, sources[n], name, env))
     setup += views
     return "\n".join(setup), f"SELECT * FROM (\n{select}\n) LIMIT {int(limit)}"
