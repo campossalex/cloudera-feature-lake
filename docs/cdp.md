@@ -158,9 +158,14 @@ The tiering service is its own YARN application, not a job in the session.
   for the slot. `uninstall.sh --data` drops the instance and the slots with it.
 - **Port 8084 is Cloudera Manager's.** The Event Server of the Cloudera Management Service
   listens on 8084, so the SQL editor uses 8094.
-- **YARN memory.** The session needs about 8 GB plus the tiering service. Preflight warns
-  below 10 GB available; stop other YARN apps or reduce `taskmanager.memory.process.size` in
-  `bin/flink-session.sh`.
+- **YARN memory.** The session needs an 8 GB container (TaskManager) and 10 GB in all, plus
+  ~3 GB per tiering service; Cloudera Manager's defaults are smaller. Preflight runs
+  `bin/yarn_memory.py`, which reads NodeManager *Container Memory* and ResourceManager
+  *Container Memory Maximum* through the Cloudera Manager API and, below 16 GB / 8 GB, raises
+  them and restarts YARN (`CM_PASSWORD`, `YARN_NM_MEMORY_MB`, `YARN_MAX_ALLOCATION_MB`,
+  `YARN_AUTOCONFIG=0` to only check: see the README). It refuses when 16 GB is more than half
+  the host's RAM. If the free memory is still short, stop other YARN apps or reduce
+  `taskmanager.memory.process.size` in `bin/flink-session.sh`.
 
 ## Iceberg REST Catalog (optional)
 

@@ -17,12 +17,18 @@
 #
 # Prerequisites (cloudera-ce-aws config.yml): single_node_enable_flink: true (default),
 # single_node_enable_fluss: true (default) and single_node_enable_fluss_server: true.
+#
+# YARN memory: install.sh raises NodeManager Container Memory to 16 GB and Container
+# Memory Maximum to 8 GB through the Cloudera Manager API when they are lower, then
+# restarts YARN. Set in the environment or in /opt/feature-lake/feature-lake.env:
+#   CM_PASSWORD=...   Cloudera Manager admin password (default 12345678); also CM_USER, CM_URL
+#   YARN_NM_MEMORY_MB, YARN_MAX_ALLOCATION_MB   the targets;  YARN_AUTOCONFIG=0  check only
 set -euo pipefail
 cd "$(dirname "$0")"
 . bin/common.sh
 [ "$(id -u)" != 0 ] || die "run install.sh as ec2-user, not root (it uses sudo where it needs to): the Flink session, the apps and HDFS paths belong to the installing user"
 
-usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 NEW_MODE=complete SERVICES_ONLY=0 RESET=0
 for a in "$@"; do
   case $a in
@@ -69,8 +75,28 @@ for j in fluss-flink-1.20-1.0.0.jar fluss-lake-iceberg-1.0.0.jar iceberg-flink-r
 done
 ok "Flink parcel with the Fluss, Iceberg and Kafka jars"
 yarn node -list >/dev/null 2>&1 || die "YARN does not answer (yarn node -list)"
+# YARN memory, through the Cloudera Manager API: the session needs an 8 GB container and,
+# with the tiering service, ~13 GB in all. Cloudera Manager's defaults are smaller; raise
+# them and restart YARN if needed (bin/yarn_memory.py; CM_PASSWORD, YARN_AUTOCONFIG=0).
+yrc=0
+yout=$(FQDN=$FQDN python3 bin/yarn_memory.py 2>&1) || yrc=$?
+case $yrc in
+  0)  ok "YARN memory: $(echo "$yout" | sed 's/ *\[ok\]//' | paste -sd ';' - | sed 's/;/; /g')" ;;
+  10) echo "$yout" | sed 's/^/    /'
+      for _ in $(seq 36); do
+        yarn node -list 2>/dev/null | grep -q RUNNING && break; sleep 5
+      done
+      yarn node -list 2>/dev/null | grep -q RUNNING || die "no YARN NodeManager RUNNING 3 min after the restart"
+      ok "raised YARN memory and restarted YARN" ;;
+  *)  echo "$yout" | sed 's/^/    /' >&2
+      warn "YARN memory not checked or not changed (see above); the Flink session may not fit" ;;
+esac
 avail=$(curl -fs "http://$FQDN:8088/ws/v1/cluster/metrics" | python3 -c 'import json,sys; print(json.load(sys.stdin)["clusterMetrics"]["availableMB"])' 2>/dev/null || echo 0)
-if [ "$avail" -lt 12288 ]; then warn "YARN has ${avail} MB free; the session needs ~10.5 GB (JM 2g + TM 8g)"; else ok "YARN: ${avail} MB free"; fi
+if yarn application -list -appStates RUNNING,ACCEPTED 2>/dev/null | grep -q feature-lake-session; then
+  ok "YARN: ${avail} MB free (the Flink session is already running)"
+elif [ "$avail" -lt 10240 ]; then
+  warn "YARN has ${avail} MB free; the session needs 10 GB (JM 2g + TM 8g): stop other YARN applications"
+else ok "YARN: ${avail} MB free"; fi
 for t in curl rsync envsubst java hadoop kafka-topics; do command -v $t >/dev/null || die "$t not found"; done
 PYTHON=${PYTHON:-$(command -v python3.11 || command -v python3.12 || true)}
 [ -n "$PYTHON" ] || die "python3.11 not found"

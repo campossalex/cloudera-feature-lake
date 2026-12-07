@@ -106,8 +106,28 @@ checkout:
 ./start.sh cluster --tags fluss
 ```
 
-The node needs about 12 GB of free YARN memory for the Flink session (JobManager 2 GB,
-TaskManager 8 GB with 16 slots, one per job), on top of the tiering service.
+The Flink session needs 10 GB of YARN memory (JobManager 2 GB, TaskManager 8 GB with 16
+slots, one per job), on top of the tiering service (~3 GB). `install.sh` checks YARN through
+the Cloudera Manager API and, when they are lower, raises *Container Memory*
+(`yarn.nodemanager.resource.memory-mb`) to 16 GB and *Container Memory Maximum*
+(`yarn.scheduler.maximum-allocation-mb`) to 8 GB, then restarts YARN. It signs in as `admin`
+with `12345678` by default; set your own in the environment or in
+`/opt/feature-lake/feature-lake.env`:
+
+| Variable | Default | |
+|---|---|---|
+| `CM_PASSWORD` · `CM_USER` · `CM_URL` | `12345678` · `admin` · `http://<node>:7180` | Cloudera Manager admin (cloudera-ce-aws `common_password`) |
+| `YARN_NM_MEMORY_MB` | `16384` | minimum NodeManager Container Memory |
+| `YARN_MAX_ALLOCATION_MB` | `8192` | minimum Container Memory Maximum |
+| `YARN_AUTOCONFIG` | `1` | `0`: only check and warn, never change settings or restart YARN |
+
+```bash
+CM_PASSWORD='<your common_password>' ./install.sh
+```
+
+Restarting YARN stops every running YARN application; `install.sh` then starts the session
+and the tiering service again, and the jobs resume from their retained checkpoints. Values
+above the targets are never lowered, so reruns don't restart anything.
 
 ## Install
 
@@ -223,6 +243,7 @@ decides which ports you can reach; otherwise use an SSH tunnel.
 | `bin/common.sh` | paths, ports and helpers shared by every script |
 | `bin/render.sh` | fills in the `${VAR}` placeholders from `/opt/feature-lake/feature-lake.env` |
 | `bin/flink-session.sh` | `start`, `status`, `stop`: the YARN session and the SQL Gateway |
+| `bin/yarn_memory.py` | checks YARN's container memory through the Cloudera Manager API; raises it and restarts YARN if needed |
 | `bin/postgres.sh` | the PostgreSQL instance on `:5433` (systemd unit `feature-lake-postgres`) |
 | `bin/services.sh` | `start`, `stop`, `restart`, `status` of the apps |
 | `bin/submit_sql.py` | runs a SQL file through the SQL Gateway, skipping jobs that already run (`--only` picks jobs) |
