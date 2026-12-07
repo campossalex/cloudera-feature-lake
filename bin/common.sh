@@ -55,6 +55,10 @@ fluss_leader_check() {
   command -v zookeeper-client >/dev/null || return 0
   zookeeper-client -server "$FQDN:2181" stat /fluss/coordinators/active 2>&1 | grep -q 'Node does not exist' || return 0
   warn "the Fluss coordinator is not the leader (ZooKeeper session expired?): restarting it"
+  if ! systemctl cat fluss-coordinator >/dev/null 2>&1; then
+    # Newer cloudera-ce-aws runs Fluss as a Cloudera Manager service, not a systemd unit.
+    die "restart the Fluss Coordinator role in Cloudera Manager (Fluss > Instances), then rerun"
+  fi
   sudo systemctl restart fluss-coordinator
   for _ in $(seq 30); do
     sleep 2

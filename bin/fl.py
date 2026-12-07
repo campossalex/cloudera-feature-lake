@@ -8,6 +8,8 @@ uninstall.sh. Only the standard library, so it runs with any python3.
                                                those whose desired state is running)
     fl.py job-names                            one Flink job name per line
     fl.py databases                            the Fluss databases the app writes to
+    fl.py lake-snapshots                       "<source|store> <name> <n>" per tiered table:
+                                               its Iceberg snapshot count (-1: unreadable)
     fl.py overview
 
 APP_URL defaults to http://localhost:$EDITOR_PORT.
@@ -70,6 +72,19 @@ def main(argv):
     if cmd == "databases":
         for d in call("GET", "jobs")["databases"]:
             print(d)
+        return 0
+    if cmd == "lake-snapshots":
+        tiered = [("source", x["name"]) for x in call("GET", "sources")["sources"]
+                  if (x.get("materialize") or {}).get("tiering")]
+        tiered += [("store", x["name"]) for x in call("GET", "stores")["stores"] if x.get("tiering")]
+        for kind, name in tiered:
+            try:
+                req = urllib.request.Request(f"{APP}/api/fl/lake/{kind}/{name}")
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    n = len(json.load(r).get("rows") or [])
+            except (urllib.error.URLError, ValueError, OSError):
+                n = -1
+            print(kind, name, n)
         return 0
     if cmd == "overview":
         print(json.dumps(call("GET", "overview"), indent=2))

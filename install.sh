@@ -20,6 +20,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 . bin/common.sh
+[ "$(id -u)" != 0 ] || die "run install.sh as ec2-user, not root (it uses sudo where it needs to): the Flink session, the apps and HDFS paths belong to the installing user"
 
 usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 NEW_MODE=complete SERVICES_ONLY=0 RESET=0
@@ -74,7 +75,9 @@ for t in curl rsync envsubst java hadoop kafka-topics; do command -v $t >/dev/nu
 PYTHON=${PYTHON:-$(command -v python3.11 || command -v python3.12 || true)}
 [ -n "$PYTHON" ] || die "python3.11 not found"
 
-sudo mkdir -p "$FL_HOME" && sudo chown "$(id -un):$(id -gn)" "$FL_HOME"
+# Everything under $FL_HOME belongs to the installing user (an earlier run as root would
+# leave subdirectories this user cannot write).
+sudo mkdir -p "$FL_HOME" && sudo chown -R "$(id -un):$(id -gn)" "$FL_HOME"
 mkdir -p "$RUN" "$LOGS"
 
 # ── 2. Environment file ──────────────────────────────────────────────────────
@@ -157,8 +160,11 @@ FLINK_URL=$(cat "$RUN/flink_url")
 export GATEWAY_URL=http://localhost:$GATEWAY_PORT FLINK_URL SQL_DIR=$FL_HOME/sql
 
 # ── 9. Fluss tiering service (complete mode) ─────────────────────────────────
-if [ "$MODE" = complete ]; then
-  log "Fluss tiering service"
+# Keeps one working tiering service on YARN: submits it when none runs, and replaces one
+# that fails on the Avro clash. That failure only shows once a tiered table exists, so
+# this runs again after the jobs are deployed (step 11).
+ensure_tiering() {
+  local tid
   tid=$(python3 bin/tiering_app.py "http://$FQDN:8088" || true)
   if [[ $tid == *avro-broken ]]; then
     # Submitted without Avro 1.12 (e.g. by cloudera-ce-aws): it fails on every tiering
@@ -189,6 +195,10 @@ if [ "$MODE" = complete ]; then
       && ok "submitted the Fluss tiering service" \
       || warn "could not submit the tiering service: see $LOGS/tiering-submit.log (job E will only see what Fluss holds)"
   fi
+}
+if [ "$MODE" = complete ]; then
+  log "Fluss tiering service"
+  ensure_tiering
 fi
 
 # ── 10. Apps ─────────────────────────────────────────────────────────────────
@@ -225,6 +235,23 @@ else
   EXPECTED=("${FEATURE_JOBS[@]}" "${SCORING[@]}")
   log "Waiting for ${#EXPECTED[@]} jobs to be RUNNING"
   $PY bin/submit_sql.py wait "${EXPECTED[@]}"
+
+  if [ "$MODE" = complete ]; then
+    # Step 9 can't tell a tiering service that fails on the Avro clash until it has a
+    # tiered table to work on: wait for the first Iceberg snapshot (a round every ~30 s),
+    # replacing the service if it breaks meanwhile.
+    log "Checking that tiering reaches Iceberg"
+    lake_ok=0
+    for _ in $(seq 24); do
+      if $PY bin/fl.py lake-snapshots 2>/dev/null | awk '$3 > 0 {found=1} END {exit !found}'; then
+        lake_ok=1; break
+      fi
+      if [[ $(python3 bin/tiering_app.py "http://$FQDN:8088" || true) == *avro-broken ]]; then ensure_tiering; fi
+      sleep 15
+    done
+    if [ "$lake_ok" = 1 ]; then ok "Iceberg snapshots are being committed"
+    else warn "no Iceberg snapshot after 6 min: check the tiering service in the YARN UI (bin/tiering_app.py)"; fi
+  fi
 fi
 
 # ── 12. Done ─────────────────────────────────────────────────────────────────
