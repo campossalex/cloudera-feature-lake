@@ -42,6 +42,11 @@
   #result { margin-top: 10px; }
   .statusline { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-size: 13px; }
   .CodeMirror { min-height: 260px; }
+  /* Title: "<store> → <feature>", the store a link back to it. */
+  h1 .fl-storelink { color: var(--info); font-weight: 500; text-decoration: none; }
+  h1 .fl-storelink:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+  h1 .fl-feat { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  h1 .fl-arrow { color: var(--muted); font-weight: 400; }
 </style>
 </head>
 <body>
@@ -449,16 +454,22 @@ cm.on("change", changed);
 window.addEventListener("beforeunload", e => { if (dirty && !IS_NEW) { e.preventDefault(); e.returnValue = ""; } });
 
 // ── loading ──
+// The page title: the store this feature belongs to (a link back to it), an arrow, then the feature.
+function setTitle(...rest) {
+  $("title").replaceChildren(
+    h("a.fl-storelink", { href: `/stores/${enc(STORE)}`, title: `Open the feature store ${STORE}` }, STORE),
+    h("span.fl-feat", h("span.fl-arrow", { "aria-hidden": "true" }, "→"), ...rest));
+}
 function renderTop() {
   if (IS_NEW) {
-    $("title").textContent = "New feature";
+    setTitle("New feature");
     $("statusline").replaceChildren(h("span.muted", `in ${STORE} (${storeDef.table}, key ${storeDef.key_column})`));
     $("topActs").replaceChildren();
     $("tabs").hidden = true;
     return;
   }
   const running = feat.status.state === "RUNNING", url = `${base}/features/${enc(NAME)}`;
-  $("title").replaceChildren(feat.name, h("span.tag", feat.mode === "sql" ? "SQL" : "wizard"), feat.description ? infoTip(feat.description) : null);
+  setTitle(feat.name, h("span.tag", feat.mode === "sql" ? "SQL" : "wizard"), feat.description ? infoTip(feat.description) : null);
   $("statusline").replaceChildren(stateBadge(feat.status.state), h("span.muted.mono", feat.job_name), h("span.muted", `v${feat.version} · ${feat.template_label}`),
     feat.status.deployment?.error ? h("span.error", feat.status.deployment.error.slice(0, 240)) : null);
   $("topActs").replaceChildren(
@@ -498,7 +509,7 @@ async function loadFeature() {
     setTpl("window_agg", false); sourceChanged(false); argOptions(); suggestOutName(); resetVisibility();
     generate(); dirty = false;
   } else {
-    try { await loadFeature(); } catch (e) { $("title").textContent = NAME; $("statusline").replaceChildren(h("span.error", e.message)); return; }
+    try { await loadFeature(); } catch (e) { setTitle(NAME); $("statusline").replaceChildren(h("span.error", e.message)); return; }
     writeForm(feat);
     diagram.load();
     if (feat.script) { lastScript = feat.script; CodeMirror.runMode(feat.script, "text/x-flinksql", $("gen")); }
