@@ -66,7 +66,7 @@ start_one() {
       wait_url "http://localhost:$EDITOR_PORT/api/fl/overview" 30 || warn "editor not answering: $LOGS/editor.log" ;;
     featureapi)
       PORT=$FEATURE_API_PORT launch featureapi "$APP/feature_api" "$VENV/bin/python" -u app.py
-      wait_url "http://localhost:$FEATURE_API_PORT/v1/stores" 30 || warn "feature API not answering: $LOGS/featureapi.log" ;;
+      wait_url "http://localhost:$FEATURE_API_PORT/health" 30 || warn "feature API not answering: $LOGS/featureapi.log" ;;
     datagen)
       launch datagen "$APP/datagen" "$VENV/bin/python" -u baseline_generator.py ;;
     outliers)

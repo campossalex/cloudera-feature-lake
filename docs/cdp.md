@@ -228,6 +228,54 @@ sudo systemctl status feature-lake-postgres fluss-coordinator fluss-tablet
 yarn application -list
 ```
 
+### Alerts, health and the lookup API's serving rules
+
+Two optional settings in `/opt/feature-lake/feature-lake.env` (restart the apps after a change:
+`bin/services.sh restart editor featureapi`):
+
+| Variable | Effect |
+|---|---|
+| `ALERT_WEBHOOK_URL` | Every job alert (failed, lost, restarted, running again) is POSTed here as `{"text": ...}`: a Slack incoming webhook works as is. Alerts are listed on `/alerts` and by `bin/fl.py alerts` either way. |
+| `FEATURE_API_KEY` | The lookup API on `:9052` requires `X-API-Key: <key>` (except `/health`). The app's lookup tester and the Health strip send it for you. |
+| `SERVED_LOG_TOPIC` | The lookup API sends every answer (store or set, key, values, defaults, stale, request parameters) to this Kafka topic, fire and forget. `bin/fl.py import seed/served_log.json` then `deploy-all` lands it in Fluss and Iceberg (one more ingest job). |
+
+The reconciler checks the jobs every 10 s and raises one alert per change of state; a restart
+is seen from Flink's `numRestarts`. The Health strip on a store page comes from the lookup
+API's own lookups over the last 5 minutes (`GET /v1/stores/<store>/stats`): nothing extra is
+read from Fluss. A row's age is its `last_updated_at`, which every feature of the store writes,
+so "stale" means no feature has written that key for longer than the store's max staleness.
+Defaults and checks are serving rules: changing them does not make a new job version or need a
+redeploy (the lookup API reloads them within 15 s).
+
+### The offline store: history and trends
+
+With history on (the store's Settings), the app deploys `fl-history-<store>`: an `INSERT` from
+the Fluss virtual table `<store>$changelog` (every insert, update and delete, the full row after
+the partial updates merged) into `<store>__history`, a Fluss **log** table tiered to Iceberg
+whenever the cluster has the lake (`MODE=complete`), whether or not the store's own table is.
+Columns: the key, every store column, `last_updated_at`, and `change_type`, `log_offset`,
+`logged_at` (Fluss reserves `_change_type` and `_log_offset`, hence the names). `logged_at` is
+the Fluss commit time: when the lookup API could first serve the change, which is what a
+point-in-time read must use. Fluss keeps the log's tail (`table.log.ttl`, 7 days by default);
+Iceberg keeps everything, as `<db>.<store>__history` in Hue/Impala.
+
+A feature that adds a column redeploys the history job (a new query: it starts from just before
+the old one stopped; the overlap is dropped by `(key, log_offset)`, unique per change).
+
+The Trend tab and the editor's lake queries are **Flink batch jobs**: each needs a
+free task slot of the session. The session has 20 (`taskmanager.numberOfTaskSlots` in
+`bin/flink-session.sh`; YARN has no room for a second 8 GB TaskManager on a 16 GB node), and a
+batch request is refused with a clear message when none is free. Raised parallelisms take slots
+too: the Flink UI's overview shows what is free.
+
+| Call | What |
+|---|---|
+| `GET /api/fl/stores/<s>/features/<f>/profile?days=N` | per day: row versions, nulls, min, mean, max (N from 1 to 365; default the store's `profile_days`); cached an hour, `&refresh=1` |
+| `GET /v1/sets/<set>/<key>`, `POST /v1/sets/<set>/lookup` | a feature set from the lookup API |
+
+`bin/fl.py profile <store> <feature> --days N`, `sets` and `set-lookup` do the same from a
+shell.
+
 ### A job failed
 
 The Flink UI on `:18081` shows the exception. Jobs restart with exponential backoff (10 s to

@@ -1,0 +1,25 @@
+{
+  "description": "Optional: the Lookup API's served log as a source, materialized into Fluss and tiered to Iceberg. Set SERVED_LOG_TOPIC=fl_served_log in /opt/feature-lake/feature-lake.env, restart featureapi (bin/services.sh restart featureapi), then: bin/fl.py import seed/served_log.json && bin/fl.py deploy-all (one more ingest job: it needs a free task slot)",
+  "sources": [
+    {
+      "name": "served_log", "kind": "kafka", "format": "json",
+      "tags": ["serving", "audit"], "owner": "data-platform",
+      "description": "Every answer of the Lookup API (SERVED_LOG_TOPIC): the store or feature set, the key, the values served, which were defaults, whether the row was stale, and the request parameters. What each model actually saw.",
+      "connection": {"topic": "fl_served_log", "startup": "earliest"},
+      "columns": [
+        {"name": "served_at", "type": "TIMESTAMP(3)"},
+        {"name": "kind", "type": "STRING"},
+        {"name": "name", "type": "STRING"},
+        {"name": "version", "type": "INT"},
+        {"name": "lookup_key", "type": "STRING"},
+        {"name": "found", "type": "BOOLEAN"},
+        {"name": "stale", "type": "BOOLEAN"},
+        {"name": "features", "type": "STRING"},
+        {"name": "defaulted", "type": "STRING"},
+        {"name": "params", "type": "STRING"}
+      ],
+      "watermark": {"column": "served_at", "delay_seconds": 5},
+      "materialize": {"database": "betting", "table": "served_log", "tiering": true, "freshness": "30s", "buckets": 4, "bucket_key": "lookup_key"}
+    }
+  ]
+}

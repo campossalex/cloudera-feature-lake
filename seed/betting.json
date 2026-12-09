@@ -3,6 +3,7 @@
   "sources": [
     {
       "name": "bets", "kind": "kafka", "format": "json",
+      "tags": ["betting", "events"], "owner": "data-platform",
       "description": "Every bet placed (datagen/baseline_generator.py and the outlier generator).",
       "connection": {"topic": "bets", "startup": "earliest"},
       "columns": [
@@ -20,6 +21,7 @@
     },
     {
       "name": "bet_settlements", "kind": "kafka", "format": "avro",
+      "tags": ["betting", "events"], "owner": "data-platform",
       "description": "Every settled bet: win, loss or void, with stake and payout. Avro, its schema in Cloudera Schema Registry (subject bet_settlements-value).",
       "connection": {"topic": "bet_settlements", "startup": "earliest", "subject": "bet_settlements-value"},
       "columns": [
@@ -36,6 +38,7 @@
     },
     {
       "name": "login_events", "kind": "kafka", "format": "json",
+      "tags": ["security", "events"], "owner": "data-platform",
       "description": "Every login, with device, IP and country.",
       "connection": {"topic": "login_events", "startup": "earliest"},
       "columns": [
@@ -53,6 +56,7 @@
     },
     {
       "name": "players", "kind": "cdc_postgres",
+      "tags": ["pii", "kyc"], "owner": "data-platform",
       "description": "Player profiles in PostgreSQL (betting.public.players).",
       "connection": {"host": "${PG_HOST}", "port": ${PG_PORT}, "database": "betting", "schema": "public", "table": "players",
                      "username": "cdc_user", "password": "admin1", "publication": "betting_pub"},
@@ -67,6 +71,7 @@
     },
     {
       "name": "player_wallets", "kind": "cdc_postgres",
+      "tags": ["payments"], "owner": "data-platform",
       "description": "Wallet balances in PostgreSQL (betting.public.player_wallets), changed by every payout.",
       "connection": {"host": "${PG_HOST}", "port": ${PG_PORT}, "database": "betting", "schema": "public", "table": "player_wallets",
                      "username": "cdc_user", "password": "admin1", "publication": "betting_pub"},
@@ -82,13 +87,27 @@
   "stores": [
     {
       "name": "player_feature_store", "database": "betting", "key_column": "player_id", "key_type": "STRING",
-      "buckets": 4, "tiering": false,
+      "buckets": 4, "tiering": false, "owner": "risk-team", "max_staleness": 3600,
+      "history": true, "profile_days": 14,
+      "expressions": [
+        {"name": "stake_ratio", "type": "DOUBLE", "expr": "stake / nullif(avg_stake_7d, 0)",
+         "description": "The stake of the bet being scored (request parameter ?stake=) over the player's 7-day average: above 5 is a STAKE_SPIKE."}
+      ],
       "description": "One row per player: fraud and responsible-gambling features, read by the scoring job and the inference service."
+    }
+  ],
+  "feature_sets": [
+    {
+      "name": "risk_model_v1", "owner": "risk-team", "tags": ["fraud"],
+      "description": "The inputs of the risk model, served together by the Lookup API.",
+      "features": ["player_feature_store.kyc_tier", "player_feature_store.bets_last_10min",
+                   "player_feature_store.geo_mismatches_15min", "player_feature_store.current_loss_streak",
+                   "player_feature_store.avg_stake_7d", "player_feature_store.stake_ratio"]
     }
   ],
   "features": [
     {
-      "store": "player_feature_store", "name": "player_dimensions", "mode": "wizard",
+      "store": "player_feature_store", "name": "player_dimensions", "tags": ["kyc", "payments"], "owner": "risk-team", "mode": "wizard",
       "description": "KYC tier and wallet from PostgreSQL CDC: context next to the features.",
       "spec": {
         "template": "latest", "source": "players", "alias": "p",
@@ -104,44 +123,44 @@
       "last_updated": "processing"
     },
     {
-      "store": "player_feature_store", "name": "bets_last_10min", "mode": "wizard",
+      "store": "player_feature_store", "name": "bets_last_10min", "tags": ["fraud", "velocity"], "owner": "risk-team", "mode": "wizard",
       "description": "Bets in the last 10 minutes. More than 8 = likely bot (FRAUD_HIGH / BOT_VELOCITY).",
       "spec": {
         "template": "window_agg", "source": "bets", "function": "COUNT", "argument": "*",
         "window": {"size": 10, "unit": "MINUTE"}, "time": "processing",
         "reset": {"enabled": true, "value": "0", "slide": {"size": 10, "unit": "SECOND"}, "size": {"size": 20, "unit": "MINUTE"}}
       },
-      "outputs": [{"name": "bets_last_10min", "type": "BIGINT", "role": "feature"}],
+      "outputs": [{"name": "bets_last_10min", "type": "BIGINT", "role": "feature", "default": 0, "expect": {"not_null": true, "min": 0, "max": 500}}],
       "last_updated": "event"
     },
     {
-      "store": "player_feature_store", "name": "geo_mismatches_15min", "mode": "wizard",
+      "store": "player_feature_store", "name": "geo_mismatches_15min", "tags": ["fraud", "security"], "owner": "risk-team", "mode": "wizard",
       "description": "Distinct login countries in the last 15 minutes. More than 1 = FRAUD_HIGH / GEO_MISMATCH.",
       "spec": {
         "template": "window_agg", "source": "login_events", "function": "COUNT_DISTINCT", "argument": "country",
         "window": {"size": 15, "unit": "MINUTE"}, "time": "processing",
         "reset": {"enabled": true, "value": "0", "slide": {"size": 10, "unit": "SECOND"}, "size": {"size": 30, "unit": "MINUTE"}}
       },
-      "outputs": [{"name": "geo_mismatches_15min", "type": "BIGINT", "role": "feature"}],
+      "outputs": [{"name": "geo_mismatches_15min", "type": "BIGINT", "role": "feature", "default": 0, "expect": {"min": 0}}],
       "last_updated": "event"
     },
     {
-      "store": "player_feature_store", "name": "current_loss_streak", "mode": "sql",
+      "store": "player_feature_store", "name": "current_loss_streak", "tags": ["responsible-gambling"], "owner": "risk-team", "mode": "sql",
       "description": "Length of the player's last losing streak, emitted when a win or void ends it (MATCH_RECOGNIZE). 6 or more = RG_ALERT / LOSS_STREAK.",
       "sources": ["bet_settlements"],
       "sql": "SELECT\n  player_id,\n  CAST(streak_length AS BIGINT) AS current_loss_streak,\n  last_event_ts                 AS last_updated_at\nFROM bet_settlements_live\nMATCH_RECOGNIZE (\n  PARTITION BY player_id\n  ORDER BY     event_ts\n  MEASURES\n    COUNT(L.player_id) AS streak_length,\n    LAST(L.event_ts)   AS last_event_ts\n  ONE ROW PER MATCH\n  AFTER MATCH SKIP PAST LAST ROW\n  PATTERN (L+ W)\n  DEFINE\n    L AS outcome = 'loss',\n    W AS outcome <> 'loss'\n) AS mr",
-      "outputs": [{"name": "current_loss_streak", "type": "BIGINT", "role": "feature"}],
+      "outputs": [{"name": "current_loss_streak", "type": "BIGINT", "role": "feature", "default": 0, "expect": {"min": 0}}],
       "last_updated": "event"
     },
     {
-      "store": "player_feature_store", "name": "avg_stake_7d", "mode": "wizard",
+      "store": "player_feature_store", "name": "avg_stake_7d", "tags": ["fraud", "stake"], "owner": "risk-team", "mode": "wizard",
       "description": "Average stake over the last 7 days, bootstrapped from the Iceberg history (union read). A bet over 5x it = STAKE_SPIKE. Writes no last_updated_at: the bootstrap replays week-old events.",
       "spec": {
         "template": "window_agg", "source": "bets", "function": "AVG", "argument": "amount",
         "window": {"size": 7, "unit": "DAY"}, "time": "event", "history": true,
         "reset": {"enabled": true, "value": "NULL", "slide": {"size": 1, "unit": "HOUR"}, "size": {"size": 8, "unit": "DAY"}}
       },
-      "outputs": [{"name": "avg_stake_7d", "type": "DOUBLE", "role": "feature"}],
+      "outputs": [{"name": "avg_stake_7d", "type": "DOUBLE", "role": "feature", "expect": {"min": 0}}],
       "last_updated": "none"
     }
   ]

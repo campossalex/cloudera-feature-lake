@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "featurelake-client"
+version = "0.2.0"
+description = "Python client for the FeatureLake Lookup API"
+requires-python = ">=3.8"
+optional-dependencies = { pandas = ["pandas"] }
+
+[tool.setuptools]
+py-modules = ["featurelake_client"]

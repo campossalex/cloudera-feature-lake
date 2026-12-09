@@ -7,10 +7,16 @@ deployment is recorded in the registry, with the savepoint it was stopped with a
 latest retained checkpoint, so `deploy_all` can bring every job back after the session is
 restarted, from where it left off.
 
-Two kinds of jobs:
+Three kinds of streaming jobs:
   feature   fl-<store>-<feature>   writes the feature's columns of the store
   ingest    fl-ingest-<source>     copies a Kafka/CDC source into its Fluss table
+  history   fl-history-<store>     appends every change of the store to <store>__history
+                                   (the offline store, tiered to Iceberg; offline.py)
+
+and batch jobs, run on demand over the history: daily profiles (the Trend tab). A batch job
+needs a free task slot.
 """
+import datetime
 import getpass
 import os
 import re
@@ -22,7 +28,7 @@ import zlib
 
 import requests
 
-from . import sqlgen
+from . import offline, sqlgen
 from .gateway import (GatewayError, close_session, collect_rows, flink, open_session, query_rows,
                       short_error, split_statements)
 
@@ -35,12 +41,22 @@ def env_config():
     sr = os.environ.get("SCHEMA_REGISTRY_URL", "http://localhost:7788").rstrip("/")
     return {
         "kafka_bootstrap": os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092"),
+        # complete mode has the Iceberg lake: histories are tiered to it
+        "lake": os.environ.get("MODE", "complete") != "simple",
         "fluss_bootstrap": os.environ.get("FLUSS_BOOTSTRAP", "localhost:9123"),
         "schema_registry_url": sr,
         # Cloudera Schema Registry's Confluent-compatible API, what Flink's avro-confluent
         # format speaks.
         "schema_registry_confluent_url": os.environ.get("SCHEMA_REGISTRY_CONFLUENT_URL", sr + "/api/v1/confluent"),
     }
+
+
+def _epoch_ms(iso):
+    try:
+        return int(datetime.datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ")
+                   .replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return int(time.time() * 1000)
 
 
 class EngineError(Exception):
@@ -55,6 +71,8 @@ class Engine:
         self.jobs_cache = {"at": 0.0, "jobs": []}
         self.acl_done = set()
         self.last_error = None
+        self.alerted = {}      # job name -> the state last alerted ("ok" once recovered)
+        self.restarts = {}     # job id -> numRestarts last seen
 
     # ── Flink state ──────────────────────────────────────────────────────────
 
@@ -89,6 +107,8 @@ class Engine:
             total, free = self.slots()
         except (GatewayError, requests.RequestException):
             return   # Flink unreachable: the submission says so itself
+        if total == 0:
+            return   # a new YARN session: its TaskManager starts with the first job
         if live:
             free += self.job_slots(live["jid"])
         if need > free:
@@ -135,11 +155,18 @@ class Engine:
                 if c["name"] not in have:
                     query_rows(session, sqlgen.add_column_ddl(store, c).rstrip().rstrip(";"))
                     added.append(c["name"])
+            if store.get("history"):
+                query_rows(session, offline.history_ddl(store, cols, self.env.get("lake")).rstrip().rstrip(";"))
+                _, rows = query_rows(session, f"DESCRIBE {offline.history_table(store)}")
+                have = {r[0] for r in rows}
+                for c in offline.store_columns(store, cols):
+                    if c["name"] not in have:
+                        query_rows(session, offline.history_add_column_ddl(store, c).rstrip().rstrip(";"))
         except GatewayError as e:
             raise EngineError(f"could not create or alter {sqlgen.store_table(store)}: {short_error(str(e))}")
         finally:
             close_session(session)
-        if store.get("tiering"):
+        if store.get("tiering") or (store.get("history") and self.env.get("lake")):
             self.ensure_lake_acls(store["database"])
         return added
 
@@ -222,7 +249,7 @@ class Engine:
                     src = self.reg.source(s)
                     if sqlgen.is_materialized(src) and not sqlgen.reads_direct(feature, src):
                         self.ensure_materialized(s)
-                self.ensure_store(store_name)
+                added = self.ensure_store(store_name)
                 script = self.feature_script(store_name, fname, feature)
                 runtime = sqlgen.feature_runtime(feature)
             elif kind == "ingest":
@@ -237,6 +264,16 @@ class Engine:
                 # runtime settings (parallelism, checkpoints) don't make a new version.
                 name = sqlgen.ingest_job_name(src)
                 version = zlib.crc32(sqlgen.without_runtime(script).encode()) & 0x7FFFFFFF
+            elif kind == "history":
+                store = self.reg.store(ref)
+                if not store.get("history"):
+                    raise EngineError(f"store {ref} keeps no history: turn it on in its settings")
+                self.ensure_store(ref)
+                store = self.reg.store(ref)
+                script = offline.history_script(store, store["columns"], self.env)
+                runtime = {}
+                name = offline.history_job_name(store)
+                version = zlib.crc32(script.encode()) & 0x7FFFFFFF
             else:
                 raise EngineError(f"unknown job kind {kind}")
 
@@ -261,6 +298,11 @@ class Engine:
                 path = last.get("savepoint") or last.get("checkpoint")
             elif restore not in ("auto", None):
                 path = restore
+            if kind == "history" and not path and last:
+                # New columns: a new query, so no state to restore. Start from just before
+                # the old copy stopped; the overlap is dropped by (key, log_offset).
+                script = offline.history_script(store, store["columns"], self.env,
+                                                start_ms=_epoch_ms(last.get("updated_at")) - 60_000)
             dep = self.reg.add_deployment({"job_name": name, "kind": kind, "ref": ref, "version": version,
                                            "script": script, "state": "SUBMITTING", "savepoint": None})
             try:
@@ -276,7 +318,23 @@ class Engine:
             if kind == "feature":
                 self.reg.set_desired(store_name, fname, "running")
             self.jobs_cache["at"] = 0
-            return {"job_name": name, "job_id": job_id, "restored_from": path}
+            out = {"job_name": name, "job_id": job_id, "restored_from": path}
+            if kind == "feature" and added:
+                out["history"] = self.refresh_history(store_name)
+            return out
+
+    def refresh_history(self, store_name):
+        """After new store columns: redeploy the store's history job so it copies them too.
+        Best effort: a failure is reported, the feature's deployment stands."""
+        store = self.reg.store(store_name)
+        name = offline.history_job_name(store)
+        if not store.get("history") or not self.active_job(name):
+            return None
+        try:
+            return self.deploy("history", store_name, restart=True)
+        except (EngineError, GatewayError, requests.RequestException) as e:
+            self.last_error = f"{name}: {e}"
+            return {"error": str(e)}
 
     def stop(self, name, savepoint=True, timeout=120):
         """Stop a job with a savepoint (kept for the next deploy), or cancel it."""
@@ -333,6 +391,13 @@ class Engine:
                 report["stores"][st["name"]] = {"added": self.ensure_store(st["name"])}
             except EngineError as e:
                 report["errors"][st["name"]] = str(e)
+        report["history"] = {}
+        for st in self.reg.stores():
+            if st.get("history") and st["name"] not in report["errors"]:
+                try:
+                    report["history"][st["name"]] = self.deploy("history", st["name"])
+                except (EngineError, GatewayError, requests.RequestException) as e:
+                    report["errors"][f"history {st['name']}"] = str(e)
         for src in self.reg.sources():
             if sqlgen.is_materialized(src):
                 try:
@@ -356,7 +421,49 @@ class Engine:
                 names[sqlgen.ingest_job_name(src)] = ("ingest", src["name"])
         for f in self.reg.features():
             names[sqlgen.job_name(f)] = ("feature", f"{f['store']}.{f['name']}")
+        for st in self.reg.stores():
+            if st.get("history"):
+                names[offline.history_job_name(st)] = ("history", st["name"])
         return names
+
+    # ── batch: profiles over the history ─────────────────────────────────
+
+    def need_slot(self, what):
+        try:
+            total, free = self.slots()
+        except (GatewayError, requests.RequestException):
+            return
+        if free < 1 and total:
+            raise EngineError(f"{what} needs a free task slot, and all {total} of the Flink session are taken: "
+                              "stop a job or lower a parallelism, or raise taskmanager.numberOfTaskSlots")
+
+    def batch_session(self, name):
+        session = self._session(name)
+        query_rows(session, "SET 'execution.runtime-mode' = 'batch'")
+        query_rows(session, "SET 'parallelism.default' = '1'")
+        return session
+
+    def profile(self, store_name, feature_name, days):
+        """Per day for the last `days` days (today included): the feature's columns' row
+        versions, nulls, min, mean and max, from the store's history."""
+        store = self.reg.store(store_name)
+        feature = self.reg.feature(store_name, feature_name)
+        if not store.get("history"):
+            raise EngineError(f"store {store_name} keeps no history: turn it on in its settings")
+        cols = [c for c in store["columns"] if c["owner_feature"] == feature_name and not c["deprecated"]]
+        since = datetime.date.today() - datetime.timedelta(days=days - 1)
+        sql = offline.profile_select(store, cols, since)
+        self.need_slot("the profile")
+        session = self.batch_session(f"fl-profile-{store_name}")
+        try:
+            names, rows = query_rows(session, sql, timeout=600)
+        finally:
+            close_session(session)
+        expects = {o["name"]: o.get("expect") for o in feature.get("outputs") or [] if o.get("expect")}
+        return {"store": store_name, "feature": feature_name, "days": days, "since": since.isoformat(),
+                "columns": [{"name": c["name"], "type": c["type"], "expect": expects.get(c["name"]),
+                             "numeric": bool(offline.NUMERIC.match(c["type"]))} for c in cols],
+                "rows": sorted([dict(zip(names, r)) for r in rows], key=lambda r: str(r["day"])), "sql": sql}
 
     # ── validation and preview ───────────────────────────────────────────────
 
@@ -434,7 +541,9 @@ class Engine:
             if not j or j["jid"] != dep["job_id"]:
                 if dep["state"] != "LOST":
                     self.reg.update_deployment(dep["id"], state="LOST")
+                self.check_alert(name, dep, "LOST")
                 continue
+            self.check_alert(name, dep, j["state"], self.restarts_of(j) if j["state"] == "RUNNING" else None)
             fields = {}
             if j["state"] != dep["state"]:
                 fields["state"] = j["state"]
@@ -453,6 +562,59 @@ class Engine:
                     pass
             if fields:
                 self.reg.update_deployment(dep["id"], **fields)
+
+    # ── alerts ───────────────────────────────────────────────────────────────
+    # A job that fails, is lost, restarts, or comes back raises one alert per change: kept in
+    # the registry (the Alerts page) and POSTed to ALERT_WEBHOOK_URL when set (Slack-style JSON).
+
+    # CANCELED: cancelled outside the app (its own Stop marks the deployment STOPPED, never checked).
+    BAD = {"FAILED": "error", "FAILING": "error", "LOST": "error", "CANCELED": "error", "RESTARTING": "warn"}
+
+    def restarts_of(self, j):
+        try:
+            m = flink("GET", f"/jobs/{j['jid']}/metrics?get=numRestarts", timeout=10)
+            return int(float(m[0]["value"])) if m else None
+        except (GatewayError, requests.RequestException, KeyError, ValueError, IndexError, TypeError):
+            return None
+
+    def check_alert(self, name, dep, state, restarts=None):
+        prev = self.alerted.get(name, "ok")
+        if state in self.BAD:
+            if prev != state:
+                self.alerted[name] = state
+                msg = {"LOST": "is not running in Flink any more (lost)", "RESTARTING": "is restarting",
+                       "FAILED": "failed", "FAILING": "is failing",
+                       "CANCELED": "was cancelled outside the app (Flink UI or REST)"}[state]
+                err = dep.get("error") if state in ("FAILED", "FAILING") else None
+                self.alert(self.BAD[state], name, dep, state, f"{name} {msg}" + (f": {err[:300]}" if err else ""))
+            return
+        if state == "RUNNING":
+            jid = dep.get("job_id")
+            seen = self.restarts.get(jid)
+            if restarts is not None:
+                self.restarts[jid] = restarts
+                if seen is not None and restarts > seen:
+                    self.alert("warn", name, dep, "RESTARTED", f"{name} restarted {restarts - seen} time"
+                               f"{'s' if restarts - seen > 1 else ''} ({restarts} since it was deployed)")
+            if prev != "ok":
+                self.alerted[name] = "ok"
+                self.alert("info", name, dep, "RUNNING", f"{name} is running again (was {prev.lower()})")
+
+    def alert(self, level, name, dep, state, message):
+        url, sent = os.environ.get("ALERT_WEBHOOK_URL", "").strip(), False
+        if url:
+            icon = {"error": ":red_circle:", "warn": ":warning:", "info": ":large_green_circle:"}[level]
+            try:
+                requests.post(url, json={"text": f"{icon} FeatureLake: {message}", "level": level, "job": name,
+                                         "state": state, "ref": dep.get("ref")}, timeout=5).raise_for_status()
+                sent = True
+            except requests.RequestException as e:
+                self.last_error = f"alert webhook: {e}"
+        try:
+            self.reg.add_alert({"level": level, "job_name": name, "kind": dep.get("kind"), "ref": dep.get("ref"),
+                                "state": state, "message": message, "sent": sent})
+        except Exception as e:      # an alert must never break the reconciler
+            self.last_error = f"alert: {e}"
 
     def start_reconciler(self, every=10):
         def loop():

@@ -37,10 +37,33 @@
   .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 14px 0; }
   .bar .spacer { flex: 1; }
   #list tr td:first-child b { display: block; }
+  /* The editor's title: "Sources → <name>", Sources a link back to the list. */
+  #edTitle { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  #edTitle .back { color: var(--info); font-weight: 500; text-decoration: none; }
+  #edTitle .back:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+  #edTitle .arrow { color: var(--muted); font-weight: 400; }
+  /* The right-hand side: Generated Flink DDL and Used by, as two tabs. */
+  .side .tabs { margin: 0 0 12px; }
+  .side .tabs .count { margin-left: 5px; font-size: 11px; padding: 0 6px; border-radius: 9px; background: var(--border); color: var(--fg); }
+  .uses { display: flex; flex-direction: column; gap: 8px; }
+  .use { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: var(--panel); }
+  .use .top { display: flex; align-items: center; gap: 8px; }
+  .use .top a b { font-size: 14px; }
+  .use .top .spacer { flex: 1; }
+  .use .meta { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .use .meta .mono { color: var(--fg); }
+  .usebar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .usebar .muted { flex: 1; }
+  /* The diagram popup. */
+  dialog#diagDlg { width: min(1400px, calc(100vw - 32px)); }
+  #diagDlg .dhead { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+  #diagDlg .dhead h2 { margin: 0; font-size: 16px; flex: 1; }
+  #usageDiagram { height: min(720px, calc(100vh - 140px)); }
 </style>
 </head>
 <body>
 <main><div class="wrap">
+ <div id="listView" hidden>
   <div class="head">
     <div>
       <h1>Sources <span data-info>The inventory of everything features read: Kafka topics (JSON or Avro with Schema Registry), Fluss tables,
@@ -52,12 +75,22 @@
   <div class="row" style="align-items:center;margin-bottom:10px">
     <label class="chk">Feature store
       <select id="storeFilter" aria-label="Filter by feature store"><option value="">All</option></select></label>
+    <label class="chk">Tag
+      <select id="tagFilter" aria-label="Filter by tag"><option value="">All</option></select></label>
     <span class="small muted" id="filterCount"></span>
   </div>
   <div id="listBox" class="card" style="padding:4px 8px"><div class="muted" style="padding:10px">Loading…</div></div>
+ </div>
 
-  <div id="editor" hidden style="margin-top:22px">
-    <h2 id="edTitle" style="margin-top:0">Register a source</h2>
+  <!-- The editor is a page of its own: /sources/new and /sources/<name>. -->
+  <div id="editor" hidden>
+    <div class="head">
+      <div>
+        <h1 id="edTitle">…</h1>
+        <div class="statusline" id="edStatus"></div>
+      </div>
+    </div>
+
     <div class="split">
       <div>
         <fieldset>
@@ -73,6 +106,10 @@
             <label class="f" id="fmtBox"><span>Format</span><select id="sFormat"><option value="json">JSON</option><option value="avro">Avro (Schema Registry)</option></select></label>
           </div>
           <label class="f" style="margin-top:10px"><span>Description</span><input id="sDesc"></label>
+          <div class="grid2" style="margin-top:10px">
+            <label class="f"><span>Tags</span><input id="sTags" placeholder="betting, pii"><small>Comma separated; search them with #tag (⌘K).</small></label>
+            <label class="f"><span>Owner</span><input id="sOwner" placeholder="data-platform"></label>
+          </div>
         </fieldset>
         <fieldset>
           <legend>Connection</legend>
@@ -117,15 +154,39 @@
         <div id="result"></div>
       </div>
       <div class="side">
-        <h3 style="margin-top:0">Generated Flink DDL</h3>
-        <div id="ddlErr" class="banner warn" hidden></div>
-        <div id="ddl"></div>
+        <div class="tabs" role="tablist">
+          <button class="on" data-side="ddl" type="button" role="tab">Generated Flink DDL</button>
+          <button data-side="usage" id="usageTab" type="button" role="tab" hidden>Used by<span class="count" id="usageCount"></span></button>
+        </div>
+        <div data-sidepane="ddl">
+          <div id="ddlErr" class="banner warn" hidden></div>
+          <div id="ddl"></div>
+        </div>
+        <!-- The features that read this source; the diagram opens in a popup. -->
+        <div data-sidepane="usage" hidden>
+          <div class="usebar">
+            <span class="muted small" id="usageSummary"></span>
+            <button type="button" id="diagBtn" class="small">Show diagram</button>
+          </div>
+          <div id="usageList"></div>
+        </div>
       </div>
     </div>
   </div>
 </div></main>
+<dialog id="diagDlg" aria-labelledby="diagTitle">
+  <div class="dhead">
+    <h2 id="diagTitle">Diagram</h2>
+    <button type="button" id="diagClose">Close</button>
+  </div>
+  <div id="usageDiagram"></div>
+</dialog>
 <script>
-appHeader("sources");
+// /sources: the list. /sources/new and /sources/<name>: the editor, as a page of its own.
+const ROUTE = decodeURIComponent(location.pathname.split("/")[2] || "");
+const LIST_URL = "/sources" + location.search;   // back to the list, with its store filter
+if (takeNewParam() && !ROUTE) location.replace("/sources/new" + location.search);
+appHeader("sources", ROUTE ? [["Sources", LIST_URL], ROUTE === "new" ? "Register a source" : ROUTE] : []);
 const TYPES = ["STRING", "BIGINT", "INT", "DOUBLE", "FLOAT", "DECIMAL(12,2)", "DECIMAL(14,2)", "BOOLEAN", "DATE", "TIMESTAMP(3)", "TIMESTAMP_LTZ(3)", "BYTES"];
 const CONN = {
   kafka: [["topic", "Topic", "bets", "topics"], ["startup", "Start from", ["earliest", "latest", "group"]], ["subject", "Schema Registry subject", "(topic)-value", "subjects", "avro"], ["bootstrap", "Bootstrap servers", "(cluster default)"]],
@@ -155,14 +216,19 @@ function fillStoreFilter(names) {
   sel.value = [...sel.options].some(o => o.value === cur) ? cur : "";
 }
 function renderList() {
-  const f = $("storeFilter").value;
-  const shown = sources.filter(s => !f || (f === NONE ? !storesOf(s).length : storesOf(s).includes(f)));
-  $("filterCount").textContent = f ? `${shown.length} of ${sources.length} sources` : "";
+  const f = $("storeFilter").value, tg = $("tagFilter").value;
+  const tags = [...new Set(sources.flatMap(s => s.tags || []))].sort(), want = tg || new URLSearchParams(location.search).get("tag") || "";
+  $("tagFilter").replaceChildren(h("option", { value: "" }, "All"), ...tags.map(t => h("option", { value: t }, "#" + t)));
+  $("tagFilter").value = tags.includes(want) ? want : "";
+  const t = $("tagFilter").value;
+  const shown = sources.filter(s => (!f || (f === NONE ? !storesOf(s).length : storesOf(s).includes(f))) && (!t || (s.tags || []).includes(t)));
+  $("filterCount").textContent = f || t ? `${shown.length} of ${sources.length} sources` : "";
   if (!sources.length) { $("listBox").replaceChildren(h("div.empty", { style: { border: 0 } }, "No source registered yet.")); return; }
   if (!shown.length) { $("listBox").replaceChildren(h("div.empty", { style: { border: 0 } }, "No source matches this filter.")); return; }
   $("listBox").replaceChildren(h("div.scroll-x", h("table.t", { id: "list" }, h("thead", h("tr", h("th", "Source"), h("th", "Kind"), h("th", "Reads"), h("th", "Schema"), h("th", "Materialized"), h("th", "Feature store"), h("th", "Used by"))),
-    h("tbody", shown.map(s => h("tr.click" + (editing === s.name ? ".sel" : ""), { onclick: () => edit(s.name) },
-      h("td", h("b", s.name), s.description ? h("span.small.muted", s.description) : null),
+    h("tbody", shown.map(s => h("tr.click", { onclick: () => { location.href = `/sources/${enc(s.name)}${location.search}`; } },
+      h("td", h("b", s.name), s.description ? h("span.small.muted", s.description) : null,
+        (s.tags || []).length || s.owner ? h("div.small", (s.tags || []).map(t => [h("span.tag", "#" + t), " "]), s.owner ? h("span.muted", "owner " + s.owner) : null) : null),
       h("td", kindTag(s.kind), s.format ? [" ", h("span.tag", s.format === "avro"
         ? { title: `Avro, schema in Cloudera Schema Registry: subject ${s.connection?.subject || s.connection?.topic + "-value"}` } : null,
         s.format === "avro" ? `AVRO · ${s.connection?.subject || s.connection?.topic + "-value"}` : s.format.toUpperCase())] : null),
@@ -172,6 +238,12 @@ function renderList() {
       h("td.small", storesOf(s).length ? storesOf(s).map(st => h("div", h("a", { href: `/stores/${enc(st)}`, onclick: e => e.stopPropagation() }, st))) : h("span.muted", "-")),
       h("td.small", (s.used_by || []).length ? s.used_by.map(f => { const [st, fn] = f.split("."); return h("div", h("a", { href: `/stores/${enc(st)}/features/${enc(fn)}`, onclick: e => e.stopPropagation() }, fn)); }) : h("span.muted", "-"))))))));
 }
+$("tagFilter").onchange = () => {
+  const v = $("tagFilter").value, u = new URL(location.href);
+  if (v) u.searchParams.set("tag", v); else u.searchParams.delete("tag");
+  history.replaceState(null, "", u.pathname + u.search);
+  renderList();
+};
 $("storeFilter").onchange = () => {
   const v = $("storeFilter").value, u = new URL(location.href);
   if (v) u.searchParams.set("store", v); else u.searchParams.delete("store");
@@ -238,7 +310,8 @@ function readForm() {
     if (el.closest("[hidden]")) return;
     const v = el.value.trim(); if (v !== "") conn[el.dataset.k] = el.dataset.k === "port" ? +v : v;
   });
-  const s = { name: $("sName").value.trim(), kind, description: $("sDesc").value.trim(), connection: conn, columns: readCols() };
+  const s = { name: $("sName").value.trim(), kind, description: $("sDesc").value.trim(), connection: conn, columns: readCols(),
+              tags: $("sTags").value.split(/[,\s]+/).map(t => t.replace(/^#/, "").toLowerCase()).filter(Boolean), owner: $("sOwner").value.trim() || null };
   if (kind === "kafka") s.format = $("sFormat").value;
   if ($("wmCol").value) s.watermark = { column: $("wmCol").value, delay_seconds: +$("wmDelay").value || 0 };
   if (kind.startsWith("cdc") && $("sPk").value.trim()) s.primary_key = $("sPk").value.split(",").map(x => x.trim()).filter(Boolean);
@@ -256,6 +329,7 @@ function readForm() {
 function writeForm(s) {
   $("sName").value = s.name || ""; $("sName").disabled = !!editing;
   $("sDesc").value = s.description || "";
+  $("sTags").value = (s.tags || []).join(", "); $("sOwner").value = s.owner || "";
   $("sFormat").value = s.format || "json";
   setKind(s.kind || "kafka", s.connection || {});
   $("cols").tBodies[0].replaceChildren(); (s.columns || []).forEach(colRow);
@@ -270,26 +344,78 @@ function writeForm(s) {
 }
 function matVisibility() { $("mFields").style.opacity = $("mOn").checked ? 1 : .45; $("mTier").disabled = !$("mOn").checked; }
 
+let current = null;   // the source being edited, as the API returned it
 function openEditor(title) {
-  $("editor").hidden = false; $("edTitle").textContent = title; $("result").replaceChildren(); $("discMsg").textContent = "";
-  $("editor").scrollIntoView({ behavior: "smooth", block: "start" });
+  $("editor").hidden = false; $("result").replaceChildren(); $("discMsg").textContent = "";
+  $("edTitle").replaceChildren(h("a.back", { href: LIST_URL, title: "Back to the sources" }, "Sources"),
+                               h("span.arrow", { "aria-hidden": "true" }, "→"), title);
+  document.title = `${title} · Sources · FeatureLake`;
 }
 async function edit(name) {
-  editing = name; loadList();
+  editing = name;
   history.replaceState(null, "", `/sources/${enc(name)}${location.search}`);
   try {
-    const s = await GET(`/api/fl/sources/${enc(name)}`);
-    openEditor(`Source ${name}`); $("del").hidden = false; writeForm(s);
+    const s = current = await GET(`/api/fl/sources/${enc(name)}`);
+    openEditor(name); $("del").hidden = false; writeForm(s); renderUsage(s);
+    $("edStatus").replaceChildren(kindTag(s.kind), (s.tags || []).map(t => h("span.tag", "#" + t)),
+      s.owner ? h("span.muted", "owner " + s.owner) : null, s.description ? h("span.muted", s.description) : null);
     if (s.ingest_job) $("result").replaceChildren(h("div.small", "Ingest job ", h("span.mono", s.ingest_job), ": ", stateBadge(s.ingest_status?.state), " ",
       h("button.small", { type: "button", onclick: e => act(e.target, () => POST(`/api/fl/sources/${enc(name)}/deploy`, { restart: s.ingest_status?.state === "RUNNING" }), "Ingest job deployed").then(() => edit(name)) },
         s.ingest_status?.state === "RUNNING" ? "Redeploy" : "Deploy")));
-  } catch (e) { toast(e.message, "err"); }
+  } catch (e) { openEditor(name); $("edStatus").replaceChildren(h("span.error", e.message)); }
 }
 function newSource() {
-  editing = null; history.replaceState(null, "", "/sources" + location.search); loadList();
-  openEditor("Register a source"); $("del").hidden = true;
+  editing = null; current = null;
+  openEditor("Register a source"); $("del").hidden = true; $("edStatus").replaceChildren();
   writeForm({ kind: "kafka", connection: { startup: "earliest" }, columns: [] });
 }
+
+// ── where it is used ──
+const READS = {
+  fluss: ["Fluss table", "Reads the materialized Fluss table"],
+  union: ["Fluss + Iceberg", "Union read: history from Iceberg, then live from Fluss"],
+  kafka: ["Kafka (direct)", "Reads the topic straight from Kafka, not the Fluss table"],
+};
+let usageDiagram, usageName;
+function renderUsage(s) {
+  const u = s.usage || [];
+  usageName = s.name;
+  $("usageTab").hidden = false;
+  $("usageCount").textContent = u.length;
+  $("usageSummary").textContent = u.length
+    ? `${u.length} feature${u.length > 1 ? "s" : ""} in ${new Set(u.map(x => x.store)).size} store${new Set(u.map(x => x.store)).size > 1 ? "s" : ""} read ${s.name}.`
+    : "No feature reads this source yet.";
+  $("usageList").replaceChildren(h("div.uses", u.map(x => {
+    const href = `/stores/${enc(x.store)}/features/${enc(x.feature)}`;
+    return h("div.use",
+      h("div.top", h("a", { href }, h("b", x.feature)), h("span.spacer"), stateBadge(x.state)),
+      h("div.meta", h("a", { href: `/stores/${enc(x.store)}` }, x.store), " · reads ",
+        READS[x.reads] ? h("span", { title: READS[x.reads][1] }, READS[x.reads][0]) : x.reads),
+      (x.outputs || []).length ? h("div.meta", "writes ", h("span.mono", x.outputs.join(", "))) : null,
+      x.description ? h("div.meta", x.description) : null);
+  })));
+}
+function sideTab(name) {
+  document.querySelectorAll("[data-side]").forEach(b => { b.classList.toggle("on", b.dataset.side === name); b.setAttribute("aria-selected", b.dataset.side === name); });
+  document.querySelectorAll("[data-sidepane]").forEach(p => p.hidden = p.dataset.sidepane !== name);
+}
+document.querySelectorAll("[data-side]").forEach(b => b.onclick = () => sideTab(b.dataset.side));
+// The diagram is built when the popup first opens (it needs its size), and polls only while open.
+$("diagBtn").onclick = () => {
+  $("diagTitle").textContent = `Where ${usageName} is used`;
+  $("diagDlg").showModal();
+  if (!usageDiagram) {
+    const url = `/api/fl/graph/source/${enc(usageName)}`;
+    usageDiagram = new FLDiagram($("usageDiagram"), { graphUrl: url, statusUrl: url + "/status", panel: true, onChange: () => edit(usageName) });
+    usageDiagram.load();
+  } else { usageDiagram.refreshStatus(); usageDiagram.startPolling(); }
+};
+$("diagDlg").addEventListener("close", () => clearInterval(usageDiagram?.timer));
+$("diagClose").onclick = () => $("diagDlg").close();
+$("diagDlg").addEventListener("click", e => {
+  const r = $("diagDlg").getBoundingClientRect();
+  if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) $("diagDlg").close();
+});
 
 // ── live DDL ──
 let ddlTimer, ddlSeq = 0;
@@ -338,14 +464,14 @@ $("save").onclick = e => act(e.target, async () => {
   edit(r.name);
 }).catch(() => {});
 $("del").onclick = async e => {
-  const s = sources.find(x => x.name === editing);
+  const s = current;
   if (s?.used_by?.length) { toast(`Used by ${s.used_by.join(", ")}: delete or change those features first.`, "warn"); return; }
   if (!confirm(`Delete the source ${editing}?` + (s?.materialize ? " Its ingest job is stopped; the Fluss table is kept." : ""))) return;
   await act(e.target, () => DEL(`/api/fl/sources/${enc(editing)}`));
-  $("editor").hidden = true; editing = null; history.replaceState(null, "", "/sources" + location.search); loadList();
+  location.href = LIST_URL;
 };
-$("cancel").onclick = () => { $("editor").hidden = true; editing = null; history.replaceState(null, "", "/sources" + location.search); loadList(); };
-$("newBtn").onclick = newSource;
+$("cancel").onclick = () => { location.href = LIST_URL; };
+$("newBtn").onclick = () => { location.href = "/sources/new" + location.search; };
 $("addCol").onclick = () => { colRow(); };
 document.querySelectorAll("[data-kind]").forEach(b => b.onclick = () => setKind(b.dataset.kind));
 $("sFormat").onchange = () => { fmtVisibility(); if ($("sFormat").value === "avro") GET("/api/fl/subjects").then(r => fillList("subjects", r.subjects)).catch(() => {}); changed(); };
@@ -357,10 +483,9 @@ $("conn").addEventListener("change", e => {
     POST("/api/fl/discover", { kind: "fluss", connection: { database: e.target.value } }).then(r => fillList("flussTables", r.tables)).catch(() => {});
 });
 
-loadList();
-if (takeNewParam()) newSource();
-const initial = decodeURIComponent(location.pathname.split("/")[2] || "");
-if (initial) edit(initial);
+if (!ROUTE) { $("listView").hidden = false; loadList(); }
+else if (ROUTE === "new") newSource();
+else edit(ROUTE);
 </script>
 </body>
 </html>

@@ -37,9 +37,25 @@ class ApiTest(unittest.TestCase):
         names = [x["name"] for x in j["jobs"]]
         self.assertIn("fl-ingest-bets", names)
         self.assertIn("fl-player_feature_store-bets_last_10min", names)
-        self.assertEqual(len(names), 8)            # 3 ingest jobs + 5 features
+        self.assertIn("fl-history-player_feature_store", names)
+        self.assertEqual(len(names), 9)            # 3 ingest jobs + 5 features + 1 history
         self.assertEqual(j["databases"], ["betting"])
         self.assertTrue(all(x["state"] == "NOT_DEPLOYED" for x in j["jobs"]))
+
+    def test_feature_sets(self):
+        r = self.c.post("/api/fl/sets", json={"name": "s1", "features": ["player_feature_store.kyc_tier"]})
+        self.assertEqual(r.status_code, 201, r.get_json())
+        r = self.c.put("/api/fl/sets/s1", json={"features": ["player_feature_store.kyc_tier", "player_feature_store.stake_ratio"]})
+        self.assertEqual(r.get_json()["version"], 2)
+        self.assertEqual([v["version"] for v in self.c.get("/api/fl/sets/s1").get_json()["versions"]], [2, 1])
+        self.assertEqual(self.c.delete("/api/fl/sets/s1").status_code, 200)
+
+    def test_profile_days(self):
+        base = "/api/fl/stores/player_feature_store/features/bets_last_10min/profile"
+        self.assertEqual(self.c.get(base + "?days=0").status_code, 400)
+        self.assertEqual(self.c.get(base + "?days=400").status_code, 400)
+        self.assertEqual(self.c.get(base + "?days=x").status_code, 400)
+        self.assertIn(self.c.get(base + "?days=30").status_code, (422, 502))   # needs Flink
 
     def test_feature_graph_focuses(self):
         g = self.c.get("/api/fl/graph/feature/player_feature_store/bets_last_10min").get_json()

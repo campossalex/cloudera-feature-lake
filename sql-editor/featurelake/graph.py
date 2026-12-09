@@ -46,12 +46,18 @@ def _source_label(s):
     return f"{c.get('database')}.{c.get('schema') + '.' if c.get('schema') else ''}{c.get('table')}"
 
 
-def build(reg, store_names=None, focus=None):
+def build(reg, store_names=None, focus=None, source=None):
     """Nodes and edges for the given stores (default: every store). focus: a
     (store, feature) pair; its path is marked, and in a feature view the other features
-    of the store collapse into one node."""
-    stores = [reg.store(n) for n in store_names] if store_names else reg.stores()
+    of the store collapse into one node. source: a source's view, the stores of the
+    features that read it, those features drawn and each store's others collapsed."""
     sources = {s["name"]: s for s in reg.sources()}
+    if source is not None:
+        users = [f for f in reg.features() if source in sqlgen.feature_sources(f)]
+        store_names = list(dict.fromkeys(f["store"] for f in users))
+        stores = [reg.store(n) for n in store_names]
+    else:
+        stores = [reg.store(n) for n in store_names] if store_names else reg.stores()
     nodes, edges = {}, []
 
     def node(id_, **kw):
@@ -106,8 +112,11 @@ def build(reg, store_names=None, focus=None):
         feats = reg.features(st["name"])
         others = []
         for f in feats:
-            focused = focus is None or (focus[0] == st["name"] and focus[1] == f["name"])
-            if focus and not focused:
+            if source is not None:
+                focused = source in sqlgen.feature_sources(f)
+            else:
+                focused = focus is None or (focus[0] == st["name"] and focus[1] == f["name"])
+            if (focus or source is not None) and not focused:
                 others.append(f)
                 continue
             fid = f"job:{st['name']}.{f['name']}"
@@ -133,6 +142,9 @@ def build(reg, store_names=None, focus=None):
                  sublabel=", ".join(o["name"] for o in others[:3]) + ("…" if len(others) > 3 else ""),
                  ref=st["name"], features=[o["name"] for o in others])
             edges.append({"from": oid, "to": stid, "kind": "dim"})
+    if source is not None and source in sources:
+        add_source(source)                # drawn even when no feature reads it yet
+        nodes[f"src:{source}"]["focus"] = True
     return {"nodes": list(nodes.values()), "edges": edges}
 
 

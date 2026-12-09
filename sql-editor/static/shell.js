@@ -12,6 +12,8 @@ const FL_ICONS = {
   feature: '<path d="M12 3l2.4 5.4L20 9.2l-4.2 3.9 1.1 5.9L12 16.1 7.1 19l1.1-5.9L4 9.2l5.6-.8z"/>',
   source: '<path d="M4 6h16M4 12h10M4 18h7"/><path d="M17 15l3 3-3 3"/>',
   diagram: '<circle cx="5" cy="12" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 12h5l5-6M12 12l5 6"/>',
+  set: '<rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="3" y="13" width="7" height="7" rx="1.5"/><path d="M17.5 13v7M14 16.5h7"/>',
+  alert: '<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/>',
   code: '<path d="M8 8l-4 4 4 4"/><path d="M16 8l4 4-4 4"/><path d="M14 5l-4 14"/>',
   explore: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
@@ -43,9 +45,9 @@ const flEnc = encodeURIComponent;
 
 // (section, [(key, label, href, icon)])
 const FL_NAV = [
-  ["Features", [["stores", "Feature stores", "/stores", "store"]]],
+  ["Features", [["stores", "Feature stores", "/stores", "store"], ["sets", "Feature sets", "/sets", "set"]]],
   ["Data", [["sources", "Sources", "/sources", "source"]]],
-  ["Pipelines", [["pipeline", "Diagram", "/pipeline", "diagram"]]],
+  ["Pipelines", [["pipeline", "Diagram", "/pipeline", "diagram"], ["alerts", "Alerts", "/alerts", "alert"]]],
   ["Develop", [["editor", "SQL editor", "/", "code"]]],
 ];
 
@@ -58,7 +60,7 @@ function appShell(active, crumbs = []) {
     `<a class="fl-brand" href="/stores" title="FeatureLake: real-time feature stores, by Cloudera">` +
     `<img src="/static/cloudera-logo.png" alt="Cloudera"><span>FeatureLake</span></a>` +
     `<div class="fl-search" role="search">${flIcon("explore")}` +
-    `<input id="flSearch" type="search" placeholder="Search feature stores, features, sources" autocomplete="off" ` +
+    `<input id="flSearch" type="search" placeholder="Search features, sources, #tags" autocomplete="off" ` +
     `aria-label="Search FeatureLake" aria-controls="flResults" aria-expanded="false" role="combobox">` +
     `<kbd>${/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>` +
     `<ul id="flResults" class="fl-results" role="listbox" hidden></ul></div>`;
@@ -115,7 +117,7 @@ function flWire() {
       `<a role="menuitem" href="${href}"${cls ? ` class="${cls}"` : ""}>${flIcon(ic)}<span><b>${flEsc(title)}</b>` +
       (sub ? `<small>${flEsc(sub)}</small>` : "") + `</span></a>`;
     menu.innerHTML =
-      item("/sources?new=1", "source", "Source", "A Kafka topic, Fluss table or CDC table to build features from") +
+      item("/sources/new", "source", "Source", "A Kafka topic, Fluss table or CDC table to build features from") +
       item("/stores?new=1", "store", "Feature store", "A Fluss primary-key table: a key, dimensions and features") +
       (stores.length === 1
         ? item(`/stores/${flEnc(stores[0].name)}/features/new`, "feature", "Feature", `A wizard or SQL job that writes to ${stores[0].name}`)
@@ -136,7 +138,8 @@ function flWire() {
   menu.addEventListener("click", e => { if (e.target.closest('a[aria-disabled]')) e.preventDefault(); });
   document.addEventListener("click", e => { if (!e.target.closest(".fl-newwrap")) menuOpen(false); });
 
-  // Search: stores, their features and sources, fetched once on first focus.
+  // Search: stores, their features and sources, fetched once on first focus. A query matches
+  // names, output columns, descriptions, owners and tags; "#tag" lists what has that tag.
   const input = g("flSearch"), list = g("flResults");
   let index = null, sel = -1;
   async function objects() {
@@ -145,24 +148,33 @@ function flWire() {
     try {
       const [st, so] = await Promise.all([fetch("/api/fl/stores").then(r => r.json()), fetch("/api/fl/sources").then(r => r.json())]);
       for (const s of st.stores || []) {
-        index.push({ kind: "store", name: s.name, sub: "Feature store", href: `/stores/${flEnc(s.name)}` });
+        index.push({ kind: "store", name: s.name, sub: "Feature store", href: `/stores/${flEnc(s.name)}`,
+                     text: [s.description, s.owner].join(" "), tags: [] });
         for (const f of s.features || [])
           index.push({ kind: "feature", name: f.name, sub: `Feature · ${s.name}`, href: `/stores/${flEnc(s.name)}/features/${flEnc(f.name)}`,
-                       extra: (f.outputs || []).join(" ") });
+                       extra: (f.outputs || []).join(" "), text: [f.description, f.owner].join(" "), tags: f.tags || [] });
       }
       for (const s of so.sources || [])
-        index.push({ kind: "source", name: s.name, sub: `Source · ${s.kind}`, href: `/sources/${flEnc(s.name)}` });
+        index.push({ kind: "source", name: s.name, sub: `Source · ${s.kind}`, href: `/sources/${flEnc(s.name)}`,
+                     extra: (s.columns || []).map(c => c.name).join(" "), text: [s.description, s.owner].join(" "), tags: s.tags || [] });
     } catch {}
     return index;
   }
   const open = o => { list.hidden = !o; input.setAttribute("aria-expanded", o); };
   async function render() {
     const q = input.value.trim().toLowerCase(), all = await objects();
-    const hits = all.filter(o => !q || o.name.toLowerCase().includes(q) || (o.extra || "").toLowerCase().includes(q)).slice(0, 12);
+    const score = o => {
+      if (!q) return 1;
+      if (q.startsWith("#")) return o.tags.some(t => t.startsWith(q.slice(1))) ? 3 : 0;
+      const n = o.name.toLowerCase();
+      return n.startsWith(q) ? 5 : n.includes(q) ? 4 : o.tags.some(t => t.includes(q)) ? 3
+        : (o.extra || "").toLowerCase().includes(q) ? 2 : (o.text || "").toLowerCase().includes(q) ? 1 : 0;
+    };
+    const hits = all.map(o => [score(o), o]).filter(([sc]) => sc).sort((a, b) => b[0] - a[0]).map(([, o]) => o).slice(0, 12);
     sel = -1;
     list.innerHTML = hits.length
       ? hits.map((o, i) => `<li role="option" id="flHit${i}"><a href="${o.href}">${flIcon(o.kind)}<span>${flEsc(o.name)}</span>` +
-                           `<small>${flEsc(o.sub)}</small></a></li>`).join("")
+                           `<small>${flEsc(o.sub)}${o.tags?.length ? " · " + o.tags.map(t => "#" + flEsc(t)).join(" ") : ""}</small></a></li>`).join("")
       : `<li class="none">${q ? "Nothing matches." : "Nothing to search yet."}</li>`;
     open(true);
   }

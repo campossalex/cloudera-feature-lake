@@ -24,6 +24,9 @@
   .wrap { max-width: 1500px; }
   #diagram { height: min(440px, 52vh); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
   .split { display: grid; grid-template-columns: minmax(380px, 1fr) minmax(380px, 1fr); gap: 18px; align-items: start; }
+  /* Grid children may shrink below their content: a wide table scrolls inside its column
+     instead of pushing the column under the SQL panel. */
+  .split > * { min-width: 0; }
   @media (max-width: 1000px) { .split { grid-template-columns: 1fr; } }
   .side { position: sticky; top: 12px; }
   .side pre.code { max-height: 58vh; }
@@ -37,6 +40,18 @@
   .tpl button span { font-size: 12px; color: var(--muted); }
   .tpl button.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
   #outputs td:last-child, #joins td:last-child { width: 30px; }
+  pre.diff div { white-space: pre; min-height: 1.3em; }
+  pre.diff .add { background: color-mix(in srgb, #1f9d55 16%, transparent); }
+  pre.diff .del { background: color-mix(in srgb, #d64545 16%, transparent); }
+  [data-pane=trend] tr.bad td { color: var(--danger, #d64545); }
+  [data-pane=trend] button.on { border-color: var(--accent); color: var(--accent); }
+  /* Serving and checks: one compact block per output column, its fields wrapping to the width. */
+  .sv-col { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-top: 8px; }
+  .sv-col .hd { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6px; }
+  .sv-col .fields { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; }
+  .sv-col label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
+  .sv-col label.chk { flex-direction: row; align-items: center; gap: 5px; padding-bottom: 6px; color: var(--fg); }
+  .sv-col input:not([type=checkbox]) { min-width: 0; }
   .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 14px 0; }
   .bar .spacer { flex: 1; }
   #result { margin-top: 10px; }
@@ -66,6 +81,8 @@
   <div class="tabs" role="tablist" id="tabs">
     <button class="on" data-tab="def" type="button">Definition</button>
     <button data-tab="deps" type="button">Deployments</button>
+    <button data-tab="history" type="button">History</button>
+    <button data-tab="trend" type="button" title="The feature's values day by day, from the store's history in Iceberg">Trend</button>
   </div>
 
   <section data-pane="def">
@@ -80,6 +97,11 @@
               <small>Written with every update.</small></label>
           </div>
           <label class="f" style="margin-top:10px"><span>Description</span><input id="fDesc" placeholder="What does it measure, what threshold matters?"></label>
+          <div class="grid2" style="margin-top:10px">
+            <label class="f"><span>Tags</span><input id="fTags" placeholder="fraud, velocity" list="tagList"><small>Comma separated; search them with #tag (⌘K).</small></label>
+            <label class="f"><span>Owner</span><input id="fOwner" placeholder="risk-team"><small>Who to ask about it.</small></label>
+          </div>
+          <datalist id="tagList"></datalist>
           <div style="margin-top:12px" class="seg" role="group" aria-label="Authoring mode">
             <button type="button" data-mode="wizard" class="on">Wizard</button><button type="button" data-mode="sql">Expert (SQL)</button>
           </div>
@@ -159,6 +181,16 @@
           </fieldset>
         </div>
 
+        <fieldset id="svField">
+          <legend>Serving and checks</legend>
+          <details id="svBox">
+            <summary><span id="svSum">no defaults · no checks</span> <span class="muted small">(click to set)</span></summary>
+            <p class="small muted" style="margin:8px 0">Per output column. <b>Default</b>: what the Lookup API serves when the value is null or the key has no row
+              (a serving rule: no new job version). <b>Checks</b>: run on Preview rows and counted on live lookups (the store's Health).</p>
+            <div id="svCols"></div>
+          </details>
+        </fieldset>
+
         <fieldset id="rtField">
           <legend>Runtime</legend>
           <details id="rtBox">
@@ -198,6 +230,8 @@
     </div>
   </section>
   <section data-pane="deps" hidden></section>
+  <section data-pane="history" hidden></section>
+  <section data-pane="trend" hidden></section>
 </div></main>
 <script>
 const parts = location.pathname.split("/");
@@ -247,7 +281,83 @@ const readOuts = (tb, withExpr) => [...tb.rows].map(r => {
 }).filter(o => o.name);
 const unitPair = (n, u) => ({ size: +$(n).value || 1, unit: $(u).value });
 
+// ── serving rules and checks per output column (kept here, merged into the outputs) ──
+let serving = {};   // column -> { default, expect: { not_null, min, max, values } }
+const numOrNull = v => v === "" || v == null ? null : (isNaN(+v) ? v : +v);
+function servingOf(name) {
+  const sv = serving[name] || {}, out = {};
+  if (sv.default !== undefined && sv.default !== null && sv.default !== "") out.default = sv.default;
+  const e = sv.expect || {}, ex = {};
+  if (e.not_null) ex.not_null = true;
+  if (e.min !== null && e.min !== undefined && e.min !== "") ex.min = +e.min;
+  if (e.max !== null && e.max !== undefined && e.max !== "") ex.max = +e.max;
+  if ((e.values || []).length) ex.values = e.values;
+  if (Object.keys(ex).length) out.expect = ex;
+  return out;
+}
+function renderServing(outputs) {
+  const box = $("svCols");
+  box.replaceChildren(...outputs.filter(o => o.name).map(o => {
+    const sv = serving[o.name] ||= {}, e = sv.expect ||= {};
+    const inp = (label, v, ph, on, w) => h("label", label,
+      h("input.mono", { value: v ?? "", placeholder: ph, style: { width: w }, "aria-label": `${label} of ${o.name}`, oninput: ev => { on(ev.target.value); svSummary(); } }));
+    return h("div.sv-col",
+      h("div.hd", h("b.mono", o.name), h("span.small.muted", o.type)),
+      h("div.fields",
+        inp("Default", sv.default, "none", v => sv.default = v, "90px"),
+        h("label.chk", h("input", { type: "checkbox", checked: !!e.not_null, "aria-label": `${o.name} never null`,
+          onchange: ev => { e.not_null = ev.target.checked; svSummary(); } }), "Not null"),
+        inp("Min", e.min, "-", v => e.min = v, "70px"),
+        inp("Max", e.max, "-", v => e.max = v, "70px"),
+        inp("Allowed values", (e.values || []).join(", "), "A, B, C", v => e.values = v.split(",").map(x => x.trim()).filter(Boolean), "140px")));
+  }));
+  if (!box.childElementCount) box.append(h("div.muted.small", "Add an output column first."));
+  svSummary();
+}
+function svSummary() {
+  const outs = readFormCore().outputs || [];
+  const d = outs.filter(o => servingOf(o.name).default !== undefined).length, c = outs.filter(o => servingOf(o.name).expect).length;
+  $("svSum").textContent = `${d ? `${d} default${d > 1 ? "s" : ""}` : "no defaults"} · ${c ? `checks on ${c} column${c > 1 ? "s" : ""}` : "no checks"}`;
+}
+let svNames = "";
+function servingChanged() {   // the outputs changed: re-render the rows (keeping what was typed)
+  const outs = readFormCore().outputs || [], names = outs.map(o => o.name + ":" + o.type).join(",");
+  if (names !== svNames) { svNames = names; renderServing(outs); }
+}
+const readTags = () => val($("fTags")).split(/[,\s]+/).map(t => t.replace(/^#/, "").toLowerCase()).filter(Boolean);
 function readForm() {
+  const f = readFormCore();
+  f.outputs = (f.outputs || []).map(o => ({ ...o, ...servingOf(o.name) }));
+  f.tags = readTags();
+  f.owner = val($("fOwner")) || null;
+  return f;
+}
+
+// Check preview rows against the columns' expectations: null %, min, max, distinct, breaks.
+function checkRows(cols, rows, outputs) {
+  return outputs.map(o => {
+    const i = cols.indexOf(o.name);
+    if (i < 0) return null;
+    const vals = rows.map(r => r[i]), nn = vals.filter(v => v !== null && v !== undefined);
+    const nums = nn.map(Number).filter(v => !isNaN(v)), e = o.expect || {}, breaks = [];
+    const nulls = vals.length - nn.length;
+    if (e.not_null && nulls) breaks.push(`${nulls} null`);
+    if (e.min !== undefined) { const n = nums.filter(v => v < e.min).length; if (n) breaks.push(`${n} below ${e.min}`); }
+    if (e.max !== undefined) { const n = nums.filter(v => v > e.max).length; if (n) breaks.push(`${n} above ${e.max}`); }
+    if (e.values) { const n = nn.filter(v => !e.values.includes(String(v))).length; if (n) breaks.push(`${n} not in ${e.values.join("/")}`); }
+    return { name: o.name, nullPct: vals.length ? Math.round(100 * nulls / vals.length) : 0,
+             min: nums.length && nums.length === nn.length ? Math.min(...nums) : null,
+             max: nums.length && nums.length === nn.length ? Math.max(...nums) : null,
+             distinct: new Set(nn.map(String)).size, checked: !!o.expect, breaks };
+  }).filter(Boolean);
+}
+function checksTable(stats) {
+  return h("table.t", h("thead", h("tr", h("th", "Column"), h("th", "Null %"), h("th", "Min"), h("th", "Max"), h("th", "Distinct"), h("th", "Checks"))),
+    h("tbody", stats.map(c => h("tr", h("td.mono", c.name), h("td", c.nullPct + "%"), h("td.mono", c.min ?? "-"), h("td.mono", c.max ?? "-"), h("td", c.distinct),
+      h("td", !c.checked ? h("span.muted.small", "none") : c.breaks.length ? h("span.error", c.breaks.join(" · ")) : h("span.ok", "✓ pass"))))));
+}
+
+function readFormCore() {
   const f = { store: STORE, name: val($("fName")) || (IS_NEW ? "draft" : NAME), description: val($("fDesc")), mode, last_updated: $("fLu").value };
   if (mode === "sql") {
     f.sql = cm.getValue();
@@ -366,6 +476,10 @@ function writeForm(f) {
   $("fName").value = f.name === "draft" ? "" : f.name || "";
   $("fName").disabled = !IS_NEW;
   $("fDesc").value = f.description || "";
+  $("fTags").value = (f.tags || []).join(", ");
+  $("fOwner").value = f.owner || "";
+  serving = Object.fromEntries((f.outputs || []).map(o => [o.name, { default: o.default, expect: { ...(o.expect || {}) } }]));
+  svNames = "";
   $("fLu").value = f.last_updated || "event";
   setMode(f.mode || "wizard", false);
   if (f.mode === "sql") {
@@ -399,6 +513,8 @@ function writeForm(f) {
     $("rSize").value = r.size?.size ?? 20; $("rSizeU").value = r.size?.unit || "MINUTE";
     const o = (f.outputs || [])[0] || {};
     $("aOut").value = o.name || ""; $("aType").value = o.type || "BIGINT";
+    // A saved feature keeps its column name: changing the window must not rename it.
+    if (o.name) $("aOut").dataset.touched = "1"; else delete $("aOut").dataset.touched;
   }
   sourceChanged(false);
 }
@@ -477,7 +593,7 @@ function suggestOutName() {
 let genTimer, genSeq = 0, lastScript = "";
 function changed() {
   dirty = true;
-  runtimeSummary(); refreshRuntimeInfo();
+  runtimeSummary(); refreshRuntimeInfo(); servingChanged();
   clearTimeout(genTimer);
   genTimer = setTimeout(generate, 350);
 }
@@ -511,7 +627,14 @@ $("btnValidate").onclick = e => act(e.target, async () => {
 });
 $("btnPreview").onclick = e => act(e.target, async () => {
   show(h("div.muted.small", "Running the query for up to 20 s…"));
-  try { const r = await POST(`${base}/preview`, { ...readForm(), limit: 20, seconds: 20 }); show(h("div", h("div.small.muted", `${r.rows.length} rows (the latest change per row)`), rowsTable(r.columns, r.rows))); }
+  try {
+    const f = readForm(), r = await POST(`${base}/preview`, { ...f, limit: 20, seconds: 20 });
+    const stats = r.rows.length ? checkRows(r.columns, r.rows, f.outputs) : [];
+    const broken = stats.filter(c => c.breaks.length);
+    show(h("div", h("div.small.muted", `${r.rows.length} rows (the latest change per row)`), rowsTable(r.columns, r.rows),
+      stats.length ? [h("h3", "Column profile and checks", broken.length ? h("span.error.small", { style: { marginLeft: "8px" } }, `${broken.length} column${broken.length > 1 ? "s" : ""} break their checks`) : null),
+        checksTable(stats)] : null));
+  }
   catch (err) { show(h("div.banner.err", h("span.error", err.message))); }
 });
 async function save(deploy) {
@@ -535,7 +658,175 @@ document.querySelectorAll("[data-tpl]").forEach(b => b.onclick = () => { setTpl(
 document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => {
   document.querySelectorAll("#tabs button").forEach(x => x.classList.toggle("on", x === b));
   document.querySelectorAll("[data-pane]").forEach(p => p.hidden = p.dataset.pane !== b.dataset.tab);
+  if (b.dataset.tab === "history") loadHistory();
+  if (b.dataset.tab === "trend") loadTrend();
 });
+
+// ── trend: the feature's columns per day, from the store's history (the offline store) ──
+const trendParams = new URLSearchParams(location.search);
+let trendDays = trendParams.get("days") || "";
+async function loadTrend(refresh = false) {
+  const pane = document.querySelector("[data-pane=trend]");
+  if (IS_NEW) { pane.replaceChildren(h("div.empty", "Save the feature first: its trend comes from the store's history.")); return; }
+  const daysIn = h("input", { type: "number", min: 1, max: 365, value: trendDays, placeholder: "store default", style: { width: "110px" }, "aria-label": "Days" });
+  const setDays = d => {
+    trendDays = String(d || "");
+    const u = new URL(location.href); trendDays ? u.searchParams.set("days", trendDays) : u.searchParams.delete("days"); history.replaceState(null, "", u);
+    loadTrend();
+  };
+  daysIn.onkeydown = e => { if (e.key === "Enter") setDays(daysIn.value); };
+  const bar = h("div.row", { style: { gap: "6px", alignItems: "center", flexWrap: "wrap", marginBottom: "10px" } },
+    h("span.small.muted", "Last"), [7, 14, 30, 90].map(d => h("button.small" + (String(d) === trendDays ? ".on" : ""), { type: "button", onclick: () => setDays(d) }, `${d} days`)),
+    h("label.chk.small", "or ", daysIn, " days"), h("button.small", { type: "button", onclick: () => setDays(daysIn.value) }, "Show"),
+    h("button.small", { type: "button", title: "Results are cached for an hour", onclick: () => loadTrend(true) }, "Refresh"));
+  pane.replaceChildren(bar, h("div.muted.small", "Reading the history (a Flink batch query)…"));
+  let p;
+  try {
+    const q = new URLSearchParams();
+    if (trendDays) q.set("days", trendDays);
+    if (refresh) q.set("refresh", "1");
+    p = await GET(`${base}/features/${enc(NAME)}/profile${q.toString() ? "?" + q : ""}`);
+  } catch (e) {
+    pane.replaceChildren(bar, h("div.error", e.message),
+      /keeps no history/.test(e.message) ? h("p.small", h("a", { href: `/stores/${enc(STORE)}` }, "Turn history on"), " in the store's Settings: the trend starts from then.") : null);
+    return;
+  }
+  if (!trendDays) daysIn.placeholder = `${p.days} (store default)`;
+  const allDays = []; for (let d = new Date(p.since + "T00:00:00Z"); allDays.length < p.days; d = new Date(d.getTime() + 864e5)) allDays.push(d.toISOString().slice(0, 10));
+  const byDay = Object.fromEntries(p.rows.map(r => [String(r.day).slice(0, 10), r]));
+  const cards = p.columns.map(c => {
+    const pts = allDays.map(day => {
+      const r = byDay[day];
+      if (!r) return { day };
+      const n = r[c.name + "__n"] || 0;
+      return { day, rows: r.rows, nullPct: r.rows ? 100 * (1 - n / r.rows) : null, min: r[c.name + "__min"], mean: r[c.name + "__mean"], max: r[c.name + "__max"] };
+    });
+    const e = c.expect || {};
+    const bad = pts.filter(x => x.rows && ((e.min != null && x.min != null && x.min < e.min) || (e.max != null && x.max != null && x.max > e.max) || (e.not_null && x.nullPct > 0)));
+    return h("div.card", { style: { marginBottom: "12px" } },
+      h("div.row", { style: { justifyContent: "space-between", alignItems: "baseline" } },
+        h("h3", { style: { margin: 0 } }, h("span.mono", c.name), " ", h("span.small.muted", c.type)),
+        h("span.small", c.expect ? (bad.length ? h("span.error", `${bad.length} day${bad.length > 1 ? "s" : ""} break the checks`) : h("span.muted", "within the checks every day")) : h("span.muted", "no checks"))),
+      c.numeric ? trendChart(pts, e) : null,
+      nullBars(pts),
+      h("details", h("summary.small.muted", "Daily values"), h("div.scroll-x", h("table.t.small", h("thead", h("tr", h("th", "Day"), h("th", "Row versions"), h("th", "Null"), c.numeric ? [h("th", "Min"), h("th", "Mean"), h("th", "Max")] : null)),
+        h("tbody", pts.filter(x => x.rows).reverse().map(x => h("tr", { class: bad.includes(x) ? "bad" : "" }, h("td.mono", x.day), h("td", x.rows), h("td", fmtPct(x.nullPct)),
+          c.numeric ? [h("td", fmtNum(x.min)), h("td", fmtNum(x.mean)), h("td", fmtNum(x.max))] : null)))))));
+  });
+  pane.replaceChildren(bar,
+    h("p.small.muted", `Every version of the store's rows written per day (UTC), from ${p.since}, read from the history table: `,
+      "what the Lookup API could serve that day. Days with no change are empty. ",
+      p.cached_at ? `Computed ${fmtTime(new Date(p.cached_at * 1000).toISOString())}; cached for an hour.` : ""),
+    p.rows.length ? cards : h("div.empty", "No change logged in this period yet."),
+    h("details", h("summary.small.muted", "The query"), sqlBlock(p.sql)));
+}
+const fmtNum = v => v == null ? "-" : Math.abs(v) >= 1000 || Number.isInteger(v) ? String(Math.round(v * 100) / 100) : v.toPrecision(4);
+const fmtPct = v => v == null ? "-" : `${v < 1 && v > 0 ? v.toFixed(1) : Math.round(v)}%`;
+const SVGNS = "http://www.w3.org/2000/svg";
+function svg(tag, attrs = {}, ...kids) {
+  const el = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  kids.flat().forEach(k => k && el.append(k));
+  return el;
+}
+// Mean per day as a line, min to max as a band, the checks' bounds as dashed lines.
+function trendChart(pts, e) {
+  const W = 640, H = 150, L = 46, R = 8, T = 10, B = 22, have = pts.filter(x => x.mean != null);
+  if (!have.length) return null;
+  let lo = Math.min(...have.map(x => x.min), e.min ?? Infinity), hi = Math.max(...have.map(x => x.max), e.max ?? -Infinity);
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const x = i => L + (pts.length === 1 ? (W - L - R) / 2 : i * (W - L - R) / (pts.length - 1)), y = v => T + (H - T - B) * (1 - (v - lo) / (hi - lo));
+  const segs = [[]];
+  pts.forEach((p, i) => { if (p.mean == null) { if (segs.at(-1).length) segs.push([]); } else segs.at(-1).push([i, p]); });
+  const g = svg("svg", { viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img", "aria-label": "Daily min, mean and max", style: "max-height:170px;display:block" });
+  [lo, (lo + hi) / 2, hi].forEach(v => g.append(svg("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--border)" }),
+    svg("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end", "font-size": 10, fill: "var(--muted)" }, fmtNum(v))));
+  for (const s of segs.filter(s => s.length)) {
+    const band = s.map(([i, p]) => `${x(i)},${y(p.max)}`).concat(s.slice().reverse().map(([i, p]) => `${x(i)},${y(p.min)}`)).join(" ");
+    g.append(svg("polygon", { points: band, fill: "var(--accent)", "fill-opacity": .15 }),
+      svg("polyline", { points: s.map(([i, p]) => `${x(i)},${y(p.mean)}`).join(" "), fill: "none", stroke: "var(--accent)", "stroke-width": 2 }));
+    s.forEach(([i, p]) => g.append(svg("circle", { cx: x(i), cy: y(p.mean), r: 2.5, fill: "var(--accent)" },
+      svg("title", {}, `${p.day}: mean ${fmtNum(p.mean)}, min ${fmtNum(p.min)}, max ${fmtNum(p.max)}, ${p.rows} row versions`))));
+  }
+  for (const [k, v] of [["min", e.min], ["max", e.max]]) if (v != null)
+    g.append(svg("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--danger, #d64545)", "stroke-dasharray": "4 3" }),
+      svg("text", { x: W - R, y: y(v) - 3, "text-anchor": "end", "font-size": 10, fill: "var(--danger, #d64545)" }, `check ${k} ${v}`));
+  const step = Math.max(1, Math.ceil(pts.length / 8));
+  pts.forEach((p, i) => { if (i % step === 0 || i === pts.length - 1) g.append(svg("text", { x: x(i), y: H - 6, "text-anchor": "middle", "font-size": 10, fill: "var(--muted)" }, p.day.slice(5))); });
+  return g;
+}
+function nullBars(pts) {
+  const W = 640, H = 34, L = 46, R = 8, bw = Math.max(2, (W - L - R) / pts.length - 2);
+  const g = svg("svg", { viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img", "aria-label": "Nulls per day", style: "max-height:40px;display:block" });
+  g.append(svg("text", { x: L - 6, y: H / 2 + 4, "text-anchor": "end", "font-size": 10, fill: "var(--muted)" }, "null %"));
+  pts.forEach((p, i) => {
+    const x0 = L + i * (W - L - R) / pts.length;
+    if (!p.rows) return g.append(svg("rect", { x: x0, y: H - 3, width: bw, height: 2, fill: "var(--border)" }, svg("title", {}, `${p.day}: no change`)));
+    const hgt = Math.max(1, (H - 6) * (p.nullPct || 0) / 100);
+    g.append(svg("rect", { x: x0, y: H - 2 - hgt, width: bw, height: hgt, fill: p.nullPct ? "var(--danger, #d64545)" : "var(--border)", "fill-opacity": p.nullPct ? .7 : 1 },
+      svg("title", {}, `${p.day}: ${fmtPct(p.nullPct)} null of ${p.rows}`)));
+  });
+  return g;
+}
+if (trendParams.get("days") || trendParams.get("tab") === "trend") setTimeout(() => document.querySelector("#tabs button[data-tab=trend]")?.click(), 0);
+
+// ── history: every saved version, a diff of two, restore one into the form ──
+let versions = [];
+const defText = d => (d.sql ? `-- SQL\n${d.sql.trim()}\n\n` : "") + "-- definition\n" +
+  JSON.stringify({ ...d, sql: undefined }, (k, v) => v === null ? undefined : v, 2);
+// A line diff: the longest common subsequence, then -, + and unchanged lines.
+function lineDiff(a, b) {
+  const A = a.split("\n"), B = b.split("\n"), n = A.length, m = B.length;
+  const L = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+    L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out = []; let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { out.push([" ", A[i]]); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) out.push(["-", A[i++]]);
+    else out.push(["+", B[j++]]);
+  }
+  while (i < n) out.push(["-", A[i++]]);
+  while (j < m) out.push(["+", B[j++]]);
+  return out;
+}
+function diffView(a, b) {
+  const d = lineDiff(defText(a), defText(b));
+  if (!d.some(([k]) => k !== " ")) return h("div.muted.small", "No difference.");
+  return h("pre.code.diff", d.map(([k, line]) => h("div", { class: k === "+" ? "add" : k === "-" ? "del" : "" }, `${k} ${line}`)));
+}
+async function loadHistory() {
+  const pane = document.querySelector("[data-pane=history]");
+  pane.replaceChildren(h("div.muted.small", "Loading…"));
+  try { versions = (await GET(`${base}/features/${enc(NAME)}/versions`)).versions; }
+  catch (e) { pane.replaceChildren(h("div.error", e.message)); return; }
+  const pick = (name, v, on) => h("input", { type: "radio", name, value: v, checked: on, onchange: drawDiff, "aria-label": `${name} version ${v}` });
+  const diffBox = h("div");
+  function drawDiff() {
+    const a = +pane.querySelector("input[name=va]:checked")?.value, b = +pane.querySelector("input[name=vb]:checked")?.value;
+    const A = versions.find(v => v.version === a), B = versions.find(v => v.version === b);
+    diffBox.replaceChildren(A && B ? [h("h3", `v${a} → v${b}`), diffView(A.definition, B.definition)] : h("div.muted.small", "Only one version so far."));
+  }
+  pane.replaceChildren(
+    h("p.small.muted", "A new version is saved whenever the job definition changes (template, SQL, sources, outputs). Defaults, checks, tags and owner are serving metadata: they are kept with the current version."),
+    h("table.t", h("thead", h("tr", h("th", "Version"), h("th", "Saved"), h("th", "Deploys"), h("th", { title: "Compare from" }, "From"), h("th", { title: "Compare to" }, "To"), h("th"))),
+      h("tbody", versions.map((v, i) => h("tr",
+        h("td", h("b", `v${v.version}`), v.current ? h("span.tag", { style: { marginLeft: "6px" } }, "current") : null),
+        h("td.small", fmtTime(v.saved_at)),
+        h("td.small", v.deployments.length ? v.deployments.map(d => h("div", stateBadge(d.state), " ", fmtTime(d.started_at))) : h("span.muted", "never deployed")),
+        h("td", pick("va", v.version, i === 1)), h("td", pick("vb", v.version, i === 0)),
+        h("td", v.current ? null : h("button.small", { type: "button", title: "Load this version into the form: Save (and deploy) to make it current",
+          onclick: () => restore(v) }, "Restore")))))),
+    diffBox);
+  drawDiff();
+}
+function restore(v) {
+  if (dirty && !confirm("Replace the unsaved changes in the form with version " + v.version + "?")) return;
+  writeForm({ ...feat, ...v.definition, name: NAME });
+  document.querySelector("#tabs button[data-tab=def]").click();
+  changed();
+  toast(`Version ${v.version} loaded into the form: Save or Save & deploy to make it current.`);
+}
 $("wSource").onchange = () => { sourceChanged(); suggestOutName(); };
 $("aFn").onchange = () => { argOptions(); suggestType(); suggestOutName(); changed(); };
 $("aArg").onchange = () => { suggestType(); suggestOutName(); changed(); };
@@ -603,20 +894,21 @@ async function loadFeature() {
   fill($("aType"), TYPES, "BIGINT");
   fill($("wSource"), Object.values(sources).map(s => [s.name, `${s.name} (${kindLabel(s.kind)})`]));
   fill($("xSources"), Object.keys(sources));
+  $("tagList").replaceChildren(...[...new Set([...(storeDef.features || []).flatMap(f => f.tags || []), ...Object.values(sources).flatMap(s => s.tags || [])])].sort().map(t => h("option", { value: t })));
   if (!Object.keys(sources).length) $("srcInfo").replaceChildren(h("span.error", "No source registered yet: "), h("a", { href: "/sources" }, "register one first"), ".");
   if (IS_NEW) {
     renderTop();
     $("wKey").placeholder = `s.${storeDef.key_column}`;
     setTpl("window_agg", false); sourceChanged(false); argOptions(); suggestOutName(); resetVisibility();
     generate(); dirty = false;
-    runtimeSummary(); refreshRuntimeInfo();
+    runtimeSummary(); refreshRuntimeInfo(); servingChanged();
   } else {
     try { await loadFeature(); } catch (e) { setTitle(NAME); $("statusline").replaceChildren(h("span.error", e.message)); return; }
     writeForm(feat);
     diagram.load();
     if (feat.script) { lastScript = feat.script; CodeMirror.runMode(feat.script, "text/x-flinksql", $("gen")); }
     dirty = false;
-    refreshRuntimeInfo();
+    refreshRuntimeInfo(); servingChanged();
     setInterval(() => { if (!document.hidden) loadFeature().catch(() => {}); }, 10000);
   }
 })();

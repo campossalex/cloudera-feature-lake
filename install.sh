@@ -302,12 +302,16 @@ cat <<EOF
   Homepage           http://$H:$HOMEPAGE_PORT
   Feature store app  http://$H:$EDITOR_PORT/stores   (sources: /sources, diagram: /pipeline,
                                                      SQL editor: /)
+  Feature sets       http://$H:$EDITOR_PORT/sets
   Feature lookup API http://$H:$FEATURE_API_PORT     (curl .../v1/stores/player_feature_store/BOT_001)
   Flink UI           http://$H:$FLINK_REST_PORT
   Grafana            http://$H:$GRAFANA_PORT
   Outlier generator  http://$H:$OUTLIERS_PORT
   Inference API      http://$H:$INFERENCE_PORT       (curl .../features/BOT_001)
   Cloudera Manager   http://$H:7180     Hue http://$H:8888     SMM http://$H:9991
+
+  Lookup API key     $([ -n "${FEATURE_API_KEY:-}" ] && echo "required (X-API-Key, FEATURE_API_KEY)" || echo "none: set FEATURE_API_KEY in $FL_HOME/feature-lake.env to require one")
+  Job alerts         http://$H:$EDITOR_PORT/alerts$([ -n "${ALERT_WEBHOOK_URL:-}" ] && echo "   (and the webhook)" || echo "   (set ALERT_WEBHOOK_URL for Slack)")
 
   Status:  bin/services.sh status · bin/flink-session.sh status · $PY bin/submit_sql.py jobs
   Logs:    $LOGS

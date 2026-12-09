@@ -26,6 +26,19 @@
   td .acts { display: flex; gap: 4px; justify-content: flex-end; }
   .lookup { display: flex; gap: 6px; max-width: 520px; }
   .lookup input { flex: 1; }
+  .health { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: center; font-size: 13px; margin: 6px 0 12px;
+            padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
+  .health b { font-variant-numeric: tabular-nums; }
+  .health .bad { color: var(--danger, #d64545); }
+  .tagf { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
+  .tagf button.on { border-color: var(--accent); color: var(--accent); }
+  .lookup-opts { display: flex; gap: 12px; align-items: center; margin-top: 8px; font-size: 13px; flex-wrap: wrap; }
+  .offline { max-width: 820px; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 13px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; overflow-wrap: anywhere; }
+  .expr-form { display: grid; grid-template-columns: 180px 110px 1fr auto; gap: 8px; align-items: end; margin-top: 10px; }
+  @media (max-width: 900px) { .expr-form { grid-template-columns: 1fr 1fr; } }
 </style>
 </head>
 <body>
@@ -36,23 +49,49 @@
       <div class="muted mono" id="meta"></div>
     </div>
     <div class="row">
+      <button id="settingsBtn" type="button" title="Description, owner and the serving rule (max staleness)">Settings</button>
       <button id="deployStore" type="button" title="Create the table if needed, then deploy every feature of this store that is not running">Deploy all features</button>
       <button id="delStore" type="button" class="danger">Delete</button>
       <a class="btn primary" id="newFeat">New feature</a>
     </div>
   </div>
+  <div class="health" id="health" hidden></div>
   <div id="diagram"></div>
   <div class="tabs" role="tablist">
     <button class="on" data-tab="features" type="button">Features</button>
     <button data-tab="columns" type="button">Columns</button>
     <button data-tab="lookup" type="button">Lookup</button>
+    <button data-tab="health" type="button">Health</button>
+    <button data-tab="offline" type="button" title="Every change kept in Iceberg: read by the Trend tab, Impala, Spark and pyiceberg">Offline store</button>
+    <button data-tab="expressions" type="button" title="Columns computed at lookup time">On-demand</button>
     <button data-tab="ddl" type="button">Table DDL</button>
   </div>
   <section data-pane="features"></section>
   <section data-pane="columns" hidden></section>
   <section data-pane="lookup" hidden></section>
+  <section data-pane="health" hidden></section>
+  <section data-pane="offline" hidden></section>
+  <section data-pane="expressions" hidden></section>
   <section data-pane="ddl" hidden></section>
 </div></main>
+<dialog id="setDlg"><form method="dialog" id="setForm">
+  <h2>Store settings</h2>
+  <label class="f"><span>Description</span><input name="description"></label>
+  <div class="grid2" style="margin-top:10px">
+    <label class="f"><span>Owner</span><input name="owner" placeholder="risk-team"></label>
+    <label class="f"><span>Max staleness (seconds)</span><input name="max_staleness" type="number" min="0" placeholder="no limit">
+      <small>The Lookup API marks rows older than this "stale" (and serves defaults with strict=1). A request can override it.</small></label>
+  </div>
+  <div class="grid2" style="margin-top:10px">
+    <label class="chk" style="align-self:start"><input type="checkbox" name="history"> Keep history (offline store)
+      <small style="display:block">Every change of every row, appended to <span class="mono" id="histName"></span> and tiered to Iceberg:
+        the Trend tab reads it, and so can Impala, Spark or pyiceberg. One more Flink job (a task slot).</small></label>
+    <label class="f"><span>Trend period (days)</span><input name="profile_days" type="number" min="1" max="365" placeholder="14">
+      <small>The default period of each feature's Trend tab (1 to 365); the tab can change it.</small></label>
+  </div>
+  <div class="error" id="setErr"></div>
+  <div class="actions"><button type="button" id="setCancel">Cancel</button><button class="primary" value="save">Save</button></div>
+</form></dialog>
 <script>
 const NAME = decodeURIComponent(location.pathname.split("/")[2]);
 appHeader("stores", [["Feature stores", "/stores"], NAME]);
@@ -63,6 +102,9 @@ document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
   document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x === b));
   document.querySelectorAll("[data-pane]").forEach(p => p.hidden = p.dataset.pane !== b.dataset.tab);
   if (b.dataset.tab === "ddl") loadDdl();
+  if (b.dataset.tab === "health") renderHealth();
+  if (b.dataset.tab === "offline") renderOffline();
+  if (b.dataset.tab === "expressions") renderExpressions();
 });
 
 const diagram = new FLDiagram($("diagram"), {
@@ -73,19 +115,33 @@ const diagram = new FLDiagram($("diagram"), {
 let st;
 async function load() {
   try { st = await GET(base); } catch (e) { $("title").textContent = NAME; $("meta").replaceChildren(h("span.error", e.message)); return; }
-  $("title").replaceChildren(st.name, st.tiering ? h("span.tag.fluss", "tiered") : null, st.description ? infoTip(st.description) : null);
-  $("meta").textContent = `${st.table} · key ${st.key_column} ${st.key_type} · ${st.buckets} buckets`;
-  renderFeatures(); renderColumns(); renderLookup();
+  $("title").replaceChildren(st.name, st.tiering ? h("span.tag.fluss", "tiered") : null,
+    st.history ? h("span.tag.fluss", { title: "Every change kept in " + st.history_table }, "history") : null,
+    st.description ? infoTip(st.description) : null);
+  $("meta").textContent = `${st.table} · key ${st.key_column} ${st.key_type} · ${st.buckets} buckets`
+    + (st.owner ? ` · owner ${st.owner}` : "") + (st.max_staleness != null ? ` · max staleness ${st.max_staleness}s` : "");
+  renderFeatures(); renderColumns(); renderLookup(); loadHealth();
+  if (!pane("offline").hidden) renderOffline();
+  if (!pane("expressions").hidden) renderExpressions();
 }
 
+let tagFilter = new URLSearchParams(location.search).get("tag") || "";
 function renderFeatures() {
   const p = pane("features");
+  const tags = [...new Set(st.features.flatMap(f => f.tags || []))].sort();
+  if (tagFilter && !tags.includes(tagFilter)) tagFilter = "";
+  const shown = st.features.filter(f => !tagFilter || (f.tags || []).includes(tagFilter));
+  const setTag = t => { tagFilter = t; const u = new URL(location.href); t ? u.searchParams.set("tag", t) : u.searchParams.delete("tag"); history.replaceState(null, "", u); renderFeatures(); };
+  const bar = tags.length ? h("div.tagf", h("span.small.muted", "Tags:"),
+    h("button.small" + (!tagFilter ? ".on" : ""), { type: "button", onclick: () => setTag("") }, "all"),
+    tags.map(t => h("button.small" + (t === tagFilter ? ".on" : ""), { type: "button", onclick: () => setTag(t) }, "#" + t))) : null;
   if (!st.features.length) { p.replaceChildren(h("div.empty", "No feature yet. ", h("a", { href: `/stores/${enc(NAME)}/features/new` }, "Create one"), ": a wizard for latest values and windowed aggregates, or plain SQL.")); return; }
-  p.replaceChildren(h("table.t", h("thead", h("tr", h("th", "Feature"), h("th", "How"), h("th", "Writes"), h("th", "State"), h("th", "v"), h("th"))),
-    h("tbody", st.features.map(f => {
+  p.replaceChildren(bar, h("table.t", h("thead", h("tr", h("th", "Feature"), h("th", "How"), h("th", "Writes"), h("th", "State"), h("th", "v"), h("th"))),
+    h("tbody", shown.map(f => {
       const url = `${base}/features/${enc(f.name)}`, running = f.status.state === "RUNNING";
       return h("tr.click", { onclick: e => { if (!e.target.closest("button")) location.href = `/stores/${enc(NAME)}/features/${enc(f.name)}`; } },
-        h("td", h("b", f.name), f.description ? h("div.small.muted", f.description) : null),
+        h("td", h("b", f.name), f.description ? h("div.small.muted", f.description) : null,
+          (f.tags || []).length || f.owner ? h("div.small", (f.tags || []).map(t => [h("span.tag", "#" + t), " "]), f.owner ? h("span.muted", "owner " + f.owner) : null) : null),
         h("td.small", h("span.tag", f.mode === "sql" ? "SQL" : "wizard"), " ", f.template),
         h("td", f.outputs.map(o => [h("span.tag.feat", o), " "])),
         h("td", stateBadge(f.status.state), f.status.deployment?.error ? h("div.error", { style: { maxWidth: "300px" } }, f.status.deployment.error.slice(0, 200)) : null),
@@ -97,15 +153,19 @@ function renderFeatures() {
 }
 
 function renderColumns() {
-  pane("columns").replaceChildren(h("table.t", h("thead", h("tr", h("th", "Column"), h("th", "Type"), h("th", "Role"), h("th", "Written by"), h("th", "Description"))),
+  pane("columns").replaceChildren(h("table.t", h("thead", h("tr", h("th", "Column"), h("th", "Type"), h("th", "Role"), h("th", "Written by"), h("th", { title: "Served by the Lookup API when the value is null" }, "Default"), h("th", "Description"))),
     h("tbody",
-      h("tr", h("td.mono", st.key_column), h("td.mono", st.key_type), h("td", h("span.tag.key", "key")), h("td.small.muted", "every job"), h("td.small.muted", "Primary key, the lookup key")),
+      h("tr", h("td.mono", st.key_column), h("td.mono", st.key_type), h("td", h("span.tag.key", "key")), h("td.small.muted", "every job"), h("td"), h("td.small.muted", "Primary key, the lookup key")),
       st.columns.map(c => h("tr", { style: c.deprecated ? { opacity: .5 } : null },
         h("td.mono", c.name, c.deprecated ? h("span.tag", { style: { marginLeft: "6px" } }, "deprecated") : null), h("td.mono", c.type),
         h("td", h("span.tag." + (c.role === "dimension" ? "dim" : "feat"), c.role)),
         h("td.small", c.owner_feature ? h("a", { href: `/stores/${enc(NAME)}/features/${enc(c.owner_feature)}` }, c.owner_feature) : h("span.muted", "declared")),
+        h("td.mono.small", c.default_value ?? h("span.muted", "-")),
         h("td.small.muted", c.description || ""))),
-      h("tr", h("td.mono", "last_updated_at"), h("td.mono", "TIMESTAMP(3)"), h("td", h("span.tag", "meta")), h("td.small.muted", "every job"), h("td.small.muted", "Time of the latest update (event or processing time, per feature)")))),
+      (st.expressions || []).map(e => h("tr",
+        h("td.mono", e.name), h("td.mono", e.type), h("td", h("span.tag", "on-demand")),
+        h("td.small", h("code", e.expr)), h("td"), h("td.small.muted", e.description || "Computed by the Lookup API at each lookup"))),
+      h("tr", h("td.mono", "last_updated_at"), h("td.mono", "TIMESTAMP(3)"), h("td", h("span.tag", "meta")), h("td.small.muted", "every job"), h("td"), h("td.small.muted", "Time of the latest update (event or processing time, per feature)")))),
     h("p.small.muted", "Fluss cannot drop a column: a removed feature's columns stay in the table, marked deprecated, and are no longer written."));
 }
 
@@ -115,20 +175,35 @@ function renderLookup() {
   const go = async () => {
     const k = input.value.trim(); if (!k) return;
     out.replaceChildren(h("div.muted.small", "Looking up…"));
+    const q = new URLSearchParams();
+    if (msInput.value.trim()) q.set("max_staleness", msInput.value.trim());
+    if (strict.checked) q.set("strict", "1");
+    new URLSearchParams(paramsInput.value.trim().replace(/[,\s]+/g, "&")).forEach((v, k) => { if (k) q.set(k, v); });
     try {
-      const r = await fetch(`/api/fl/lookup/${enc(NAME)}/${enc(k)}`), j = await r.json().catch(() => ({}));
-      if (r.status === 404) return out.replaceChildren(h("div.muted", j.error || "No row for this key yet."));
-      if (!r.ok) throw new Error(j.error || r.statusText);
-      out.replaceChildren(h("pre.code", JSON.stringify(j, null, 2)));
+      const r = await fetch(`/api/fl/lookup/${enc(NAME)}/${enc(k)}${q.toString() ? "?" + q : ""}`), j = await r.json().catch(() => ({}));
+      if (r.status === 404 && !("found" in j)) return out.replaceChildren(h("div.muted", j.error || "No row for this key yet."));
+      if (!r.ok && r.status !== 404) throw new Error(j.error || r.statusText);
+      const flags = [
+        j.found ? h("span.tag.feat", "found") : h("span.tag", "no row for this key"),
+        j.stale === true ? h("span.tag", { style: { color: "var(--danger, #d64545)" } }, `stale: ${j.age_seconds}s > ${j.max_staleness}s`) : j.stale === false ? h("span.tag", `fresh: ${j.age_seconds}s`) : j.age_seconds != null ? h("span.tag", `age ${j.age_seconds}s`) : null,
+        (j.defaulted || []).length ? h("span.tag", { title: j.defaulted.join(", ") }, `${j.defaulted.length} default${j.defaulted.length > 1 ? "s" : ""} served`) : null];
+      out.replaceChildren(h("div.row", { style: { gap: "6px", marginBottom: "8px" } }, flags), h("pre.code", JSON.stringify(j, null, 2)));
     } catch (e) { out.replaceChildren(h("div.error", e.message)); }
   };
+  const msInput = h("input", { placeholder: st.max_staleness != null ? `${st.max_staleness}s (store)` : "none", style: { width: "110px" }, "aria-label": "Max staleness" });
+  const strict = h("input", { type: "checkbox", "aria-label": "Strict" });
+  const exprParams = [...new Set((st.expressions || []).flatMap(e => exprNames(e.expr)).filter(n => !st.columns.some(c => c.name === n)))];
+  const paramsInput = h("input", { placeholder: exprParams.map(n => n + "=…").join(" ") || "name=value", style: { width: "200px" },
+    "aria-label": "Request parameters", title: "Request parameters of the on-demand columns: name=value, space separated" });
   input.onkeydown = e => { if (e.key === "Enter") go(); };
   Diagram_cfg().then(cfg => {
     const api = (cfg.featureApi || "http://localhost:9052").replace("localhost", location.hostname);
     pane("lookup").replaceChildren(
       h("p.small", "Served by the feature lookup API, straight from the Fluss table: ", h("code", `GET ${api}/v1/stores/${NAME}/<${st.key_column}>`),
         " and ", h("code", `POST ${api}/v1/stores/${NAME}/lookup {"keys": [...]}`), "."),
-      h("div.lookup", input, h("button.primary", { type: "button", onclick: go }, "Look up")), out);
+      h("div.lookup", input, h("button.primary", { type: "button", onclick: go }, "Look up")),
+      h("div.lookup-opts", h("label.chk", "Max staleness ", msInput), h("label.chk", strict, " strict (stale values give way to defaults)"),
+        (st.expressions || []).length ? h("label.chk", "Parameters ", paramsInput) : null), out);
   });
 }
 const Diagram_cfg = () => FLDiagram.config();
@@ -137,6 +212,133 @@ async function loadDdl() {
   try { const r = await GET(base + "/ddl"); pane("ddl").replaceChildren(sqlBlock(r.ddl), h("p.small.muted", "Created (and extended with ALTER TABLE … ADD when a feature adds a column) by the app on deploy.")); }
   catch (e) { pane("ddl").replaceChildren(h("div.error", e.message)); }
 }
+
+// ── health: the Lookup API's live numbers and the jobs' states ──
+let health = null;
+const fmtS = v => v == null ? "-" : v < 60 ? `${Math.round(v)}s` : v < 3600 ? `${Math.round(v / 60)}m` : `${(v / 3600).toFixed(1)}h`;
+async function loadHealth() {
+  try { health = await GET(`/api/fl/lookup-stats/${enc(NAME)}`); } catch (e) { health = { error: e.message }; }
+  const box = $("health"), jobs = st.features.map(f => f.status.state);
+  const down = jobs.filter(s => s !== "RUNNING").length;
+  const broken = Object.entries(health.checks || {}).filter(([, c]) => c.broken);
+  box.hidden = false;
+  box.replaceChildren(
+    h("span", "Jobs ", h("b" + (down ? ".bad" : ""), `${jobs.length - down}/${jobs.length}`), " running"),
+    health.error ? h("span.muted", { title: health.error }, /not reachable/.test(health.error) ? "Lookup API not reachable: no lookup numbers" : "Lookup API: " + health.error.slice(0, 120)) : [
+      h("span", "Lookups ", h("b", `${health.per_second}/s`), h("span.muted", ` (${health.lookups} in 5 min)`)),
+      h("span", "Found ", h("b", health.found_pct == null ? "-" : health.found_pct + "%")),
+      h("span", { title: "Age of the rows served (last_updated_at)" }, "Freshness p50 ", h("b", fmtS(health.age_p50)), " · max ",
+        h("b" + (health.max_staleness != null && health.age_max > health.max_staleness ? ".bad" : ""), fmtS(health.age_max)),
+        health.max_staleness != null ? h("span.muted", ` (limit ${fmtS(health.max_staleness)})`) : null),
+      health.stale_pct != null ? h("span", "Stale ", h("b" + (health.stale_pct ? ".bad" : ""), health.stale_pct + "%")) : null,
+      Object.keys(health.checks || {}).length ? h("span", "Checks ", h("b" + (broken.length ? ".bad" : ""), broken.length ? `${broken.length} broken` : "pass")) : null],
+    h("a.small", { href: "#", onclick: e => { e.preventDefault(); document.querySelector(".tabs button[data-tab=health]").click(); } }, "details"));
+  if (!pane("health").hidden) renderHealth();
+}
+function renderHealth() {
+  const hl = health || {};
+  pane("health").replaceChildren(
+    h("p.small.muted", "From the Lookup API's own lookups over the last 5 minutes (nothing extra is read), and the Flink job of each feature."),
+    h("table.t", h("thead", h("tr", h("th", "Feature"), h("th", "Job"), h("th", "Writes"), h("th", "Defaults served"), h("th", "Checks"))),
+      h("tbody", st.features.map(f => h("tr",
+        h("td", h("a", { href: `/stores/${enc(NAME)}/features/${enc(f.name)}` }, f.name)),
+        h("td", stateBadge(f.status.state)),
+        h("td.mono.small", f.outputs.join(", ")),
+        h("td.small", f.outputs.map(o => (hl.defaulted || {})[o] ? h("div", `${o}: ${hl.defaulted[o]}`) : null)),
+        h("td.small", f.outputs.map(o => { const c = (hl.checks || {})[o]; if (!c) return null;
+          return h("div", h("span.mono", o), ": ", c.broken ? h("span.error", `${c.broken} of ${c.checked} broken`) : h("span", `${c.checked} pass`),
+            h("span.muted", " " + JSON.stringify(c.expect))); })))))),
+    hl.error ? h("div.error.small", { style: { marginTop: "8px" } }, hl.error) : null,
+    h("p.small.muted", "Job alerts (failed, lost, restarted, recovered) are on the ", h("a", { href: "/alerts" }, "Alerts"), " page."));
+}
+setInterval(() => { if (!document.hidden && st) loadHealth(); }, 15000);
+
+// ── settings ──
+$("settingsBtn").onclick = () => {
+  const f = $("setForm");
+  f.description.value = st.description || ""; f.owner.value = st.owner || ""; f.max_staleness.value = st.max_staleness ?? "";
+  f.history.checked = !!st.history; f.profile_days.value = st.profile_days ?? ""; $("histName").textContent = `${st.database}.${st.name}__history`;
+  $("setErr").textContent = ""; $("setDlg").showModal();
+};
+$("setCancel").onclick = () => $("setDlg").close();
+$("setForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = $("setForm");
+  try {
+    const r = await PUT(base, { name: st.name, database: st.database, key_column: st.key_column, key_type: st.key_type, buckets: st.buckets,
+                      tiering: st.tiering, freshness: st.freshness, description: f.description.value.trim() || null,
+                      owner: f.owner.value.trim() || null, max_staleness: f.max_staleness.value === "" ? null : +f.max_staleness.value,
+                      history: f.history.checked, profile_days: f.profile_days.value === "" ? null : +f.profile_days.value });
+    $("setDlg").close();
+    if (r.history_error) toast("Saved, but the history job: " + r.history_error, "warn");
+    else toast(r.history_deploy ? (f.history.checked ? "Saved: the history job is starting" : "Saved: the history job is stopped (its table is kept)") : "Saved: the Lookup API applies it within 15 s");
+    load();
+  } catch (err) { $("setErr").textContent = err.message; }
+});
+
+// ── offline store: the history job and table, and what reads it ──
+const exprNames = t => [...new Set((t.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [])
+  .filter(n => !/^(and|or|not|if|else|None|True|False|coalesce|nullif|least|greatest|abs|round)$/i.test(n)))];
+async function renderOffline() {
+  const p = pane("offline");
+  if (!st.history) {
+    p.replaceChildren(h("div.empty", h("p", "This store keeps only the latest value of each key (a Fluss primary-key table)."),
+      h("p.small.muted", "Turn history on and every change of every row is appended to a log table tiered to Iceberg, in HDFS through the Hive Metastore: "
+        + "open tables Flink, Impala, Hive, Spark and pyiceberg read, kept as long as you like, with any feature's value at any past moment; "
+        + "each feature's Trend tab charts it day by day."),
+      h("button.primary", { type: "button", onclick: () => $("settingsBtn").click() }, "Turn on in Settings")));
+    return;
+  }
+  const s = st.history_status || {}, running = s.state === "RUNNING";
+  const snaps = h("div.small.muted", "");
+  p.replaceChildren(h("div.offline",
+    h("div.card",
+      h("h3", "History ", stateBadge(s.state)),
+      h("dl.kv",
+        h("dt", "Table"), h("dd.mono", st.history_table),
+        h("dt", "Job"), h("dd.mono", st.history_job),
+        h("dt", "Columns"), h("dd.small", "the key, every column, last_updated_at, change_type, log_offset, logged_at (when the Lookup API could first serve the change)"),
+        h("dt", "Iceberg"), h("dd", snaps)),
+      s.deployment?.error ? h("div.error.small", s.deployment.error.slice(0, 300)) : null,
+      h("div.row", { style: { marginTop: "10px" } },
+        h("button.small" + (running ? "" : ".primary"), { type: "button", onclick: e => act(e.target, () => POST(`${base}/history/deploy`, { restart: running }), running ? "Redeployed" : "Deployed").then(refresh) }, running ? "Redeploy" : "Deploy"),
+        running ? h("button.small.danger", { type: "button", onclick: e => act(e.target, () => POST(`${base}/history/stop`), "Stopped").then(refresh) }, "Stop") : null,
+        h("button.small", { type: "button", onclick: () => openInEditor(`SET 'execution.runtime-mode' = 'batch';\nSELECT CAST(logged_at AS DATE) AS day, COUNT(*) AS changes, COUNT(DISTINCT ${st.key_column}) AS keys\nFROM ${st.history_table}\nGROUP BY CAST(logged_at AS DATE);`) }, "Query in the SQL editor")),
+      h("p.small.muted", "Fluss keeps the table's recent tail; Iceberg keeps everything, readable from Impala in Hue as ", h("code", `${st.database}.${st.name}__history`), "."))));
+  GET(`/api/fl/lake/history/${enc(NAME)}`).then(r => snaps.replaceChildren(r.rows.length ? `${r.rows.length >= 20 ? "20+" : r.rows.length} snapshots, the latest ${fmtTime(r.rows[r.rows.length - 1][r.columns.indexOf("committed_at")])}` : "no snapshot yet: the first tiering commit comes within a minute"))
+    .catch(e => snaps.replaceChildren(/did not answer|Connection|refused/i.test(e.message) ? "unknown: Flink is not reachable"
+      : /not found|doesn't exist|lake/i.test(e.message) ? "not tiered yet (or simple mode: no lake)" : e.message.slice(0, 160)));
+}
+
+// ── on-demand columns: expressions the Lookup API computes ──
+function renderExpressions() {
+  const p = pane("expressions"), list = st.expressions || [];
+  const save = async exprs => { await PUT(base, { ...pick(st), expressions: exprs }); toast("Saved: the Lookup API serves it within 15 s"); await load(); renderExpressions(); };
+  const name = h("input.mono", { placeholder: "stake_ratio", "aria-label": "Name" }), type = h("select", { "aria-label": "Type" }, ["DOUBLE", "BIGINT", "BOOLEAN", "STRING"].map(t => h("option", t)));
+  const text = h("input.mono", { placeholder: "stake / nullif(avg_stake_7d, 0)", "aria-label": "Expression" }), desc = h("input", { placeholder: "What it means (optional)", "aria-label": "Description" });
+  const err = h("div.error");
+  p.replaceChildren(
+    h("p.small", "Columns the Lookup API computes at each lookup from the row (after defaults) and the request's parameters: ",
+      h("code", `?stake=120`), "."),
+    list.length ? h("table.t", h("thead", h("tr", h("th", "Column"), h("th", "Type"), h("th", "Expression"), h("th", "Parameters"), h("th"))),
+      h("tbody", list.map((e, i) => h("tr",
+        h("td", h("b.mono", e.name), e.description ? h("div.small.muted", e.description) : null), h("td.mono", e.type), h("td", h("code", e.expr)),
+        h("td.small.mono", exprNames(e.expr).filter(n => !st.columns.some(c => c.name === n)).join(", ") || h("span.muted", "-")),
+        h("td", h("div.acts", h("button.small", { type: "button", onclick: () => { name.value = e.name; type.value = e.type; text.value = e.expr; desc.value = e.description || ""; } }, "Edit"),
+          h("button.small.danger", { type: "button", onclick: ev => act(ev.target, () => save(list.filter((_, j) => j !== i)), "Removed") }, "Remove"))))))) : h("div.empty", "No on-demand column yet."),
+    h("div.card", { style: { marginTop: "12px" } },
+      h("div.expr-form", h("label.f", h("span", "Name"), name), h("label.f", h("span", "Type"), type), h("label.f", h("span", "Expression"), text),
+        h("button.primary", { type: "button", onclick: async ev => {
+          err.textContent = "";
+          const e = { name: name.value.trim(), type: type.value, expr: text.value.trim(), ...(desc.value.trim() ? { description: desc.value.trim() } : {}) };
+          try { await save([...list.filter(x => x.name !== e.name), e]); } catch (x) { err.textContent = x.message; }
+        } }, "Add or update")),
+      h("label.f", { style: { marginTop: "8px" } }, h("span", "Description"), desc), err,
+      h("p.small.muted", "Python syntax: + - * / %, comparisons, and / or / not, ", h("code", "a if cond else b"),
+        ", and coalesce, nullif, least, greatest, abs, round. A null input gives null, as in SQL; so does a division by zero. Names that are not columns of this store are request parameters.")));
+}
+const pick = s => ({ name: s.name, database: s.database, key_column: s.key_column, key_type: s.key_type, buckets: s.buckets,
+  tiering: s.tiering, freshness: s.freshness, description: s.description, owner: s.owner, max_staleness: s.max_staleness });
 
 function refresh() { load(); diagram.load(); }
 $("deployStore").onclick = e => act(e.target, async () => {

@@ -268,6 +268,21 @@ def feature_page(store, feature):
     return page("feature.html")
 
 
+
+
+@app.route("/sets")
+@app.route("/sets/<name>")
+def sets_page(name=None):
+    # Feature sets: the columns one model reads, served and trained on together.
+    return page("sets.html")
+
+
+@app.route("/alerts")
+def alerts_page():
+    # Job alerts the reconciler raised: failed, lost, restarted, recovered.
+    return page("alerts.html")
+
+
 @app.route("/pipeline")
 def pipeline_page():
     # Every store, source and feature job in one live diagram.

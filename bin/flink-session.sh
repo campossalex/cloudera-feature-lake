@@ -69,9 +69,10 @@ taskmanager.memory.managed.fraction: 0.1
 # buffer pool from framework off-heap memory; the default 128 MB is already taken by the
 # streaming jobs' clients ("Can't allocate enough direct buffer for batch shuffle").
 taskmanager.memory.framework.off-heap.size: 384m
-# One slot per job at parallelism 1: the demo seed runs 10 in complete mode (3 ingest jobs,
-# 5 features, 2 scoring jobs), plus room for features the admin adds and ad-hoc queries.
-taskmanager.numberOfTaskSlots: 16
+# One slot per job at parallelism 1: the demo seed runs 11 in complete mode (3 ingest jobs,
+# 5 features, the store's history copy, 2 scoring jobs), plus room for features the admin
+# adds, raised parallelisms, and the batch jobs of trends and editor queries.
+taskmanager.numberOfTaskSlots: 20
 # YARN gives a container one vcore per slot by default; the node has 8. Streaming jobs at
 # parallelism 1 mostly wait on Kafka and Fluss, so the slots share 2 cores.
 yarn.containers.vcores: 2

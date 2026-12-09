@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script>
+  // Before the stylesheets, so a saved theme applies on first paint (same key as the editor).
+  try { const t = localStorage.getItem("sqlEditor.theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
+</script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/sql/sql.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/runmode/runmode.min.js"></script>
+<link rel="stylesheet" href="/static/common.css">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/shell.css">
+<script src="/static/common.js"></script>
+<script src="/static/shell.js"></script>
+<script src="/static/app.js"></script>
+<title>Alerts · FeatureLake</title>
+<style>
+  .lvl { display: inline-block; min-width: 46px; text-align: center; font-size: 11px; font-weight: 600; border-radius: 9px; padding: 1px 7px; }
+  .lvl.error { background: color-mix(in srgb, #d64545 18%, transparent); color: #d64545; }
+  .lvl.warn { background: color-mix(in srgb, #d8a21b 20%, transparent); color: #b8860b; }
+  .lvl.info { background: color-mix(in srgb, #1f9d55 18%, transparent); color: #1f9d55; }
+</style>
+</head>
+<body>
+<main><div class="wrap">
+  <div class="head">
+    <div>
+      <h1>Alerts <span data-info>Raised by the app's reconciler, which checks every job every 10 s: a job that fails, is lost
+        (no longer in Flink), restarts, or runs again after one of those. Each change raises one alert. With ALERT_WEBHOOK_URL set
+        in /opt/feature-lake/feature-lake.env, each alert is also POSTed there as Slack-style JSON ({"text": ...}).</span></h1>
+      <div class="muted small" id="hook"></div>
+    </div>
+  </div>
+  <div id="list" class="card" style="padding:4px 8px"><div class="muted" style="padding:10px">Loading…</div></div>
+</div></main>
+<script>
+appHeader("alerts");
+// A job name back to its page: fl-<store>-<feature> or fl-ingest-<source> (the alert's ref says which).
+const link = a => !a.ref ? null : a.kind === "ingest" ? `/sources/${enc(a.ref)}`
+  : a.ref.includes(".") ? `/stores/${enc(a.ref.split(".")[0])}/features/${enc(a.ref.split(".").slice(1).join("."))}` : null;
+async function load() {
+  let r;
+  try { r = await GET("/api/fl/alerts?limit=200"); } catch (e) { $("list").replaceChildren(h("div.error", { style: { padding: "10px" } }, e.message)); return; }
+  $("hook").textContent = r.webhook ? "Each alert is also sent to the webhook (ALERT_WEBHOOK_URL)." : "No webhook set (ALERT_WEBHOOK_URL): alerts are kept here only.";
+  if (!r.alerts.length) { $("list").replaceChildren(h("div.empty", { style: { border: 0 } }, "No alert: every job has stayed up since the app started watching.")); return; }
+  $("list").replaceChildren(h("table.t", h("thead", h("tr", h("th", "When"), h("th", "Level"), h("th", "Alert"), h("th", "Job"), h("th", { title: "Sent to the webhook" }, "Sent"))),
+    h("tbody", r.alerts.map(a => h("tr",
+      h("td.small", fmtTime(a.at)), h("td", h("span.lvl." + a.level, a.level)), h("td", a.message),
+      h("td.small.mono", link(a) ? h("a", { href: link(a) }, a.job_name) : a.job_name), h("td.small", a.sent ? "✓" : h("span.muted", "-")))))));
+}
+load(); setInterval(() => { if (!document.hidden) load(); }, 15000);
+</script>
+</body>
+</html>

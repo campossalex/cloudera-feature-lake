@@ -133,3 +133,17 @@ dialog::backdrop { background: rgba(10, 12, 18, .45); }
 dialog form { padding: 18px 20px; }
 dialog h2 { margin-top: 0; }
 dialog .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+
+/* ── feature picker (picker.js: feature sets) ── */
+.picker input[type=search] { width: 100%; margin-bottom: 6px; }
+.picker-list { max-height: 420px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+.picker-store { border-bottom: 1px solid var(--border); padding: 6px 8px; }
+.picker-store:last-child { border-bottom: 0; }
+.picker-head { display: flex; gap: 8px; align-items: center; margin-bottom: 4px; }
+.picker-row { display: flex; gap: 8px; align-items: center; padding: 2px 0 2px 22px; font-size: 13px; min-width: 0; cursor: pointer; }
+.picker-row .desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+/* two columns, the right one sticky; both may shrink (a wide table scrolls inside its column) */
+.split2 { display: grid; grid-template-columns: minmax(360px, 1fr) minmax(360px, 1fr); gap: 18px; align-items: start; }
+.split2 > * { min-width: 0; }
+@media (max-width: 1000px) { .split2 { grid-template-columns: 1fr; } }
+.split2 .side { position: sticky; top: 12px; }

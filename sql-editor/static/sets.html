@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script>
+  try { const t = localStorage.getItem("sqlEditor.theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
+</script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/sql/sql.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/runmode/runmode.min.js"></script>
+<link rel="stylesheet" href="/static/common.css">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/shell.css">
+<script src="/static/common.js"></script>
+<script src="/static/shell.js"></script>
+<script src="/static/app.js"></script>
+<script src="/static/picker.js"></script>
+<title>Feature sets · FeatureLake</title>
+<style>
+  .wrap { max-width: 1400px; }
+  fieldset { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px 12px; margin: 0 0 12px; }
+  legend { font-weight: 600; padding: 0 6px; }
+  .side .tabs { margin-top: 0; }
+  .lookup { display: flex; gap: 6px; flex-wrap: wrap; }
+  .lookup input { flex: 1 1 160px; }
+</style>
+</head>
+<body>
+<main><div class="wrap">
+  <div id="listView" hidden>
+    <div class="head">
+      <div>
+        <h1>Feature sets <span data-info>A named list of store columns: what one model consumes. The Lookup API serves a set in one call
+          (GET /v1/sets/&lt;set&gt;/&lt;key&gt;), reading every store it spans, with the set's staleness rule. A set is versioned: changing its columns or rules makes a new version.</span></h1>
+        <div class="muted small">The inputs of each model, served together.</div>
+      </div>
+      <div class="row"><a class="btn primary" href="/sets/new">New feature set</a></div>
+    </div>
+    <div id="list" class="card" style="padding:4px 8px"><div class="muted" style="padding:10px">Loading…</div></div>
+  </div>
+
+  <div id="editView" hidden>
+    <div class="head">
+      <div><h1 id="title">New feature set</h1><div class="muted small" id="meta"></div></div>
+      <div class="row">
+        <button id="delBtn" type="button" class="danger" hidden>Delete</button>
+        <button id="saveBtn" type="button" class="primary">Save</button>
+      </div>
+    </div>
+    <div class="split2">
+      <div>
+        <fieldset>
+          <legend>Feature set</legend>
+          <div class="grid2">
+            <label class="f"><span>Name</span><input id="sName" class="mono" placeholder="risk_model_v1"></label>
+            <label class="f"><span>Owner</span><input id="sOwner" placeholder="risk-team"></label>
+          </div>
+          <label class="f" style="margin-top:10px"><span>Description</span><input id="sDesc" placeholder="Which model reads it"></label>
+          <div class="grid2" style="margin-top:10px">
+            <label class="f"><span>Tags</span><input id="sTags" placeholder="fraud, realtime"></label>
+            <label class="f"><span>Max staleness (seconds)</span><input id="sStale" type="number" min="0" placeholder="each store's own">
+              <small>Overrides the stores' rule for this set's lookups.</small></label>
+          </div>
+          <label class="chk" style="margin-top:8px"><input type="checkbox" id="sStrict"> strict: stale values give way to defaults</label>
+        </fieldset>
+        <fieldset>
+          <legend>Columns <span class="small muted" id="count"></span></legend>
+          <div id="picker"></div>
+        </fieldset>
+        <div class="error" id="err"></div>
+      </div>
+      <div class="side">
+        <div class="tabs" role="tablist">
+          <button class="on" data-tab="try" type="button">Try it</button>
+          <button data-tab="versions" type="button">Versions</button>
+        </div>
+        <section data-pane="try"></section>
+        <section data-pane="versions" hidden></section>
+      </div>
+    </div>
+  </div>
+</div></main>
+<script>
+const parts = location.pathname.split("/").filter(Boolean);
+const NAME = parts[1] ? decodeURIComponent(parts[1]) : null, IS_NEW = NAME === "new";
+appHeader("sets", NAME ? [["Feature sets", "/sets"], IS_NEW ? "New" : NAME] : []);
+
+async function loadList() {
+  $("listView").hidden = false;
+  let r;
+  try { r = await GET("/api/fl/sets"); } catch (e) { $("list").replaceChildren(h("div.error", { style: { padding: "10px" } }, e.message)); return; }
+  if (!r.sets.length) { $("list").replaceChildren(h("div.empty", { style: { border: 0 } }, "No feature set yet. ", h("a", { href: "/sets/new" }, "Create one"), ": the columns one model reads.")); return; }
+  $("list").replaceChildren(h("table.t", h("thead", h("tr", h("th", "Set"), h("th", "Columns"), h("th", "v"), h("th", "Rules"))),
+    h("tbody", r.sets.map(fs => h("tr.click", { onclick: () => location.href = `/sets/${enc(fs.name)}` },
+      h("td", h("b", fs.name), fs.description ? h("div.small.muted", fs.description) : null,
+        (fs.tags || []).length || fs.owner ? h("div.small", (fs.tags || []).map(t => [h("span.tag", "#" + t), " "]), fs.owner ? h("span.muted", "owner " + fs.owner) : null) : null),
+      h("td.small.mono", fs.features.join(", ")),
+      h("td.small.muted", fs.version),
+      h("td.small", fs.max_staleness != null ? `max staleness ${fs.max_staleness}s` : h("span.muted", "stores' own"), fs.strict ? " · strict" : ""))))));
+}
+
+let stores = [], fs = null, picker;
+const selected = new Set();
+const count = () => { $("count").textContent = `(${selected.size})`; };
+async function loadEditor() {
+  $("editView").hidden = false;
+  stores = (await GET("/api/fl/stores")).stores;
+  if (!IS_NEW) {
+    try { fs = await GET(`/api/fl/sets/${enc(NAME)}`); } catch (e) { $("err").textContent = e.message; return; }
+    $("title").replaceChildren(fs.name, " ", h("span.tag", `v${fs.version}`));
+    $("sName").value = fs.name; $("sName").disabled = true; $("sOwner").value = fs.owner || ""; $("sDesc").value = fs.description || "";
+    $("sTags").value = (fs.tags || []).join(", "); $("sStale").value = fs.max_staleness ?? ""; $("sStrict").checked = !!fs.strict;
+    fs.features.forEach(r => selected.add(r));
+    $("delBtn").hidden = false;
+  }
+  picker = featurePicker(stores, selected, () => { count(); renderTry(); });
+  $("picker").replaceChildren(picker); count();
+  renderTry();
+}
+document.querySelectorAll(".side .tabs button").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".side .tabs button").forEach(x => x.classList.toggle("on", x === b));
+  document.querySelectorAll(".side [data-pane]").forEach(p => p.hidden = p.dataset.pane !== b.dataset.tab);
+  if (b.dataset.tab === "versions") renderVersions();
+});
+
+function body() {
+  return { name: $("sName").value.trim(), owner: $("sOwner").value.trim() || null, description: $("sDesc").value.trim() || null,
+           tags: $("sTags").value, max_staleness: $("sStale").value === "" ? null : +$("sStale").value, strict: $("sStrict").checked,
+           features: [...selected] };
+}
+$("saveBtn").onclick = e => act(e.target, async () => {
+  const b = body();
+  if (!b.name) throw new Error("Give the set a name");
+  const r = IS_NEW ? await POST("/api/fl/sets", b) : await PUT(`/api/fl/sets/${enc(NAME)}`, b);
+  if (IS_NEW) { location.href = `/sets/${enc(r.name)}`; return; }
+  fs = { ...fs, ...r }; $("title").replaceChildren(r.name, " ", h("span.tag", `v${r.version}`)); renderTry();
+}, "Saved: the Lookup API serves it within 15 s").catch(err => $("err").textContent = err.message);
+$("delBtn").onclick = async e => {
+  if (!confirm(`Delete the feature set ${NAME}?`)) return;
+  await act(e.target, () => DEL(`/api/fl/sets/${enc(NAME)}`)); location.href = "/sets";
+};
+
+// ── try it: the set for one key, through the Lookup API ──
+let tryKey = "", tryParams = "";
+function renderTry() {
+  const p = document.querySelector("[data-pane=try]");
+  if (IS_NEW || !fs) { p.replaceChildren(h("p.small.muted", "Save the set, then look one key up here: the Lookup API serves it at ", h("code", "GET /v1/sets/<set>/<key>"), ".")); return; }
+  const used = [...new Set(fs.features.map(r => r.split(".")[0]))].map(n => stores.find(s => s.name === n)).filter(Boolean);
+  const params = [...new Set(used.flatMap(s => (s.expressions || []).filter(e => fs.features.includes(`${s.name}.${e.name}`))
+    .flatMap(e => (e.expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || []).filter(n => !s.columns.some(c => c.name === n)
+      && !/^(and|or|not|if|else|None|True|False|coalesce|nullif|least|greatest|abs|round)$/i.test(n)))))];
+  const key = h("input", { placeholder: used.map(s => s.key_column).join(" / ") || "key", value: tryKey, "aria-label": "Key", oninput: e => tryKey = e.target.value });
+  const prm = params.length ? h("input", { placeholder: params.map(n => n + "=…").join(" "), value: tryParams, "aria-label": "Parameters", oninput: e => tryParams = e.target.value }) : null;
+  const out = h("div", { style: { marginTop: "10px" } });
+  const go = async () => {
+    if (!key.value.trim()) return;
+    const q = new URLSearchParams(); new URLSearchParams((prm?.value || "").trim().replace(/[,\s]+/g, "&")).forEach((v, k) => k && q.set(k, v));
+    out.replaceChildren(h("div.muted.small", "Looking up…"));
+    try {
+      const r = await fetch(`/api/fl/set-lookup/${enc(NAME)}/${enc(key.value.trim())}${q.toString() ? "?" + q : ""}`), j = await r.json().catch(() => ({}));
+      if (!r.ok && !("found" in j)) throw new Error(j.error || r.statusText);
+      out.replaceChildren(h("table.t", h("tbody", Object.entries(j.features || {}).map(([c, v]) => h("tr",
+        h("td.mono", c), h("td.mono", v === null ? h("span.muted", "null") : String(v)), h("td.small", (j.defaulted || []).includes(c) ? h("span.tag", "default") : null))))),
+        h("details", h("summary.small.muted", "Response"), h("pre.code", JSON.stringify(j, null, 2))));
+    } catch (e) { out.replaceChildren(h("div.error", e.message)); }
+  };
+  key.onkeydown = e => { if (e.key === "Enter") go(); };
+  FLDiagramCfg().then(cfg => {
+    const api = (cfg.featureApi || "http://localhost:9052").replace("localhost", location.hostname);
+    p.replaceChildren(
+      h("div.lookup", key, prm, h("button.primary", { type: "button", onclick: go }, "Look up")), out,
+      h("p.small.muted", { style: { marginTop: "12px" } }, "From a service: ", h("code", `GET ${api}/v1/sets/${NAME}/<key>${params.length ? "?" + params.map(n => n + "=…").join("&") : ""}`),
+        ", or many keys with ", h("code", `POST ${api}/v1/sets/${NAME}/lookup {"keys": [...]}`), ". In Python: ",
+        h("code", `Client(...).get_set("${NAME}", key)`), "."));
+  });
+}
+const FLDiagramCfg = () => GET("/api/fl/config").catch(() => ({}));
+
+async function renderVersions() {
+  const p = document.querySelector("[data-pane=versions]");
+  if (!fs) { p.replaceChildren(h("p.small.muted", "Not saved yet.")); return; }
+  const r = await GET(`/api/fl/sets/${enc(NAME)}`);
+  p.replaceChildren(h("p.small.muted", "A new version whenever the columns, the max staleness or strict change."),
+    h("table.t", h("thead", h("tr", h("th", "v"), h("th", "Saved"), h("th", "Columns"), h("th", "Rules"))),
+      h("tbody", r.versions.map(v => h("tr", h("td", v.version), h("td.small", fmtTime(v.saved_at)),
+        h("td.small.mono", v.definition.features.join(", ")),
+        h("td.small", v.definition.max_staleness != null ? `${v.definition.max_staleness}s` : "-", v.definition.strict ? " strict" : ""))))));
+}
+
+if (!NAME) loadList(); else loadEditor();
+</script>
+</body>
+</html>

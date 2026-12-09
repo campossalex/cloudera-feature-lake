@@ -71,6 +71,10 @@
     <label class="f"><span>Buckets</span><input name="buckets" type="number" min="1" max="64" value="4"></label>
   </div>
   <label class="f" style="margin-top:12px"><span>Description</span><input name="description" placeholder="What is this store for?"></label>
+  <div class="grid2" style="margin-top:12px">
+    <label class="f"><span>Owner</span><input name="owner" placeholder="risk-team"></label>
+    <label class="f"><span>Max staleness (seconds)</span><input name="max_staleness" type="number" min="0" placeholder="no limit"><small>Lookups of older rows are marked stale.</small></label>
+  </div>
   <label class="chk" style="margin-top:12px"><input type="checkbox" name="tiering"> Tier to Iceberg (Fluss lake tiering): history in the lakehouse, queryable with Impala/Spark</label>
   <h3>Dimensions <span class="muted small">(optional; features can also add dimension columns)</span></h3>
   <table class="t" id="dims"><thead><tr><th>Name</th><th>Type</th><th></th></tr></thead><tbody></tbody></table>
@@ -157,6 +161,7 @@ $("form").addEventListener("submit", async e => {
   const fd = new FormData($("form"));
   const body = Object.fromEntries(fd.entries());
   body.tiering = fd.has("tiering"); body.buckets = +body.buckets;
+  body.max_staleness = body.max_staleness === "" ? null : +body.max_staleness;
   body.dimensions = [...$("dims").tBodies[0].rows].map(r => ({ name: r.cells[0].querySelector("input").value.trim(), type: r.cells[1].querySelector("select").value }))
     .filter(d => d.name);
   try {

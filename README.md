@@ -48,11 +48,41 @@ The SQL editor on `:8094` has grown into a feature-store application. An admin:
   Iceberg snapshots). `/pipeline` shows every store at once;
 - **serves the features**: the lookup API on `:9052`
   (`GET /v1/stores/<store>/<key>`, `POST /v1/stores/<store>/lookup`) reads any store by its key.
+  Per column, a **default** is served when the value is null or the key has no row; a store's
+  **max staleness** marks older rows `"stale": true`, overridable per request
+  (`?max_staleness=30s`, and `?strict=1` to serve defaults instead of stale values). The client
+  in `clients/python` (`pip install clients/python`) wraps it:
+  `Client(url).get(store, key)`, `.lookup(store, keys)`, `.lookup_df(...)`;
+- **catalogs and checks them**: features and sources carry **tags** and an **owner**
+  (searchable with ⌘K, `#fraud` lists everything tagged fraud), output columns can carry
+  **checks** (not null, min, max, allowed values) that *Preview rows* profiles and the lookup API
+  counts live, and each feature keeps its **history** (every version, a diff of any two, restore);
+- **is told when something breaks**: the store page's **Health** strip (lookups/s, found %,
+  freshness, stale %, broken checks) and the **Alerts** page (a job failed, was lost, restarted,
+  or recovered), also POSTed to `ALERT_WEBHOOK_URL` (Slack-style JSON) when it is set;
+- **keeps an offline store in Iceberg**: with **history** on (a store setting, on in the demo),
+  one job per store copies every change of every row (Fluss `$changelog`) into
+  `<store>__history`, a log table tiered to Iceberg through the Hive Metastore. Open tables on
+  HDFS, kept as long as you like, read by Flink, Impala, Hive, Spark and pyiceberg, governed by
+  the cluster's SDX: no separate offline store to run and no copy into a warehouse;
+- **charts each feature over time**: a feature's **Trend** tab shows, per day, the min / mean /
+  max and null % of its columns from the history, with days that break its checks flagged. The
+  period is a parameter: the store's `profile_days` (default 14), or any 1 to 365 days in the tab
+  (`?days=30`), the API (`.../profile?days=`), the client and the CLI;
+- **groups features for a model** (`/sets`): a **feature set** is a named, versioned list of
+  store columns, served in one call (`GET /v1/sets/<set>/<key>`);
+- **computes on-demand features**: a store's **expression columns** (`stake / nullif(avg_stake_7d, 0)`)
+  are computed by the lookup API from the row and the request's parameters (`?stake=120`);
+- **can log what it served**: with `SERVED_LOG_TOPIC` set, the lookup API sends every answer to
+  Kafka; `seed/served_log.json` registers that topic as a source materialized into Fluss and
+  Iceberg: an audit trail of what each model saw.
 
 Definitions live in a registry (the `featurelake` database on the PostgreSQL `:5433`); a
 reconciler records each job's state, checkpoints and errors every 10 s. `bin/fl.py` and
-`GET /api/fl/export` / `POST /api/fl/import` move definitions as JSON. There is **no
-authentication** in this version: restrict the ports with the EC2 security group.
+`GET /api/fl/export` / `POST /api/fl/import` move definitions as JSON. The app has **no
+authentication** in this version: restrict the ports with the EC2 security group. The lookup API
+can require a key: set `FEATURE_API_KEY` in `/opt/feature-lake/feature-lake.env` and restart it
+(`bin/services.sh restart featureapi`); clients then send `X-API-Key`.
 
 ## The demo features
 
@@ -250,7 +280,8 @@ decides which ports you can reach; otherwise use an SSH tunnel.
 | `bin/submit_sql.py` | runs a SQL file through the SQL Gateway, skipping jobs that already run (`--only` picks jobs) |
 | `bin/fl.py` | the app from the command line: `import`, `deploy-all`, `job-names`, `databases` |
 | `bin/training_set.py` | point-in-time training set through the Iceberg REST Catalog |
-| `seed/betting.json` | the demo's sources, store and features, imported by `install.sh` |
+| `seed/betting.json` | the demo's sources, store (history on, an on-demand `stake_ratio`), features and the `risk_model_v1` feature set, imported by `install.sh` |
+| `seed/served_log.json` | optional: the lookup API's served log as a source (set `SERVED_LOG_TOPIC` first) |
 | `sql-editor/featurelake/` | the app: registry, SQL generation, deploy engine, discovery, graphs, `/api/fl/` |
 | `sql-editor/static/` | the SQL editor and the app's pages; `diagram.js` is the interactive diagram |
 | `feature_api/` | the lookup API (`:9052`) |

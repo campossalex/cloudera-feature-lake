@@ -8,14 +8,16 @@ Errors come back as {"error": "..."} with 400 (a definition the generator refuse
 import copy
 import functools
 import os
+import time
 
 import requests
 from flask import Blueprint, jsonify, request
 
-from . import discovery, graph, sqlgen
+from . import discovery, graph, offline, sqlgen
+from . import expr as fexpr
 from .engine import Engine, EngineError
 from .gateway import GatewayError, close_session, open_session, query_rows, short_error
-from .registry import Conflict, NotFound, Registry
+from .registry import Conflict, NotFound, Registry, check_profile_days
 
 bp = Blueprint("featurelake", __name__)
 MASK = "••••••"
@@ -109,7 +111,23 @@ def sources_list():
 @bp.get("/api/fl/sources/<name>")
 @handle
 def source_get(name):
-    s = with_usage(reg().source(name), reg().features())
+    feats = reg().features()
+    s = with_usage(reg().source(name), feats)
+    src = reg().source(name)
+    usage = []
+    for f in feats:
+        if name not in sqlgen.feature_sources(f):
+            continue
+        spec = f.get("spec") or {}
+        reads = ("kafka" if sqlgen.reads_direct(f, src) else
+                 "union" if spec.get("history") and spec.get("source") == name else
+                 "fluss" if sqlgen.is_materialized(src) else src["kind"])
+        job = sqlgen.job_name(f)
+        st = engine().job_status(job)
+        usage.append({"store": f["store"], "feature": f["name"], "description": f.get("description"),
+                      "outputs": [o["name"] for o in f.get("outputs") or []], "reads": reads,
+                      "job_name": job, "state": (st or {}).get("state")})
+    s["usage"] = usage
     if s.get("ingest_job"):
         s["ingest_status"] = engine().job_status(s["ingest_job"])
         s["deployments"] = reg().deployments(s["ingest_job"])
@@ -247,9 +265,14 @@ def store_summary(st):
     feats = reg().features(st["name"])
     st["features"] = [{"name": f["name"], "mode": f["mode"], "outputs": [o["name"] for o in f["outputs"]],
                        "description": f.get("description"), "desired_state": f["desired_state"],
+                       "tags": f.get("tags") or [], "owner": f.get("owner"),
                        "version": f["version"], "template": graph._template_label(f),
                        "status": engine().job_status(sqlgen.job_name(f))} for f in feats]
     st["table"] = sqlgen.store_table(st)
+    if st.get("history"):
+        st["history_table"] = offline.history_table(st)
+        st["history_job"] = offline.history_job_name(st)
+        st["history_status"] = engine().job_status(st["history_job"])
     return st
 
 
@@ -277,7 +300,31 @@ def store_create():
 def store_update(name):
     b = body()
     b["name"] = name
-    return jsonify(store_summary(reg().save_store(b)))
+    before = reg().store(name)
+    st = reg().save_store(b)
+    out = store_summary(st)
+    # History switched on: start the copy job; switched off: stop it (the table is kept).
+    if st.get("history") != bool(before.get("history")):
+        try:
+            if st.get("history"):
+                out["history_deploy"] = engine().deploy("history", name)
+            else:
+                out["history_deploy"] = engine().stop(offline.history_job_name(st), savepoint=False)
+        except (EngineError, GatewayError, requests.RequestException) as e:
+            out["history_error"] = str(e)
+    return jsonify(out)
+
+
+@bp.post("/api/fl/stores/<name>/history/deploy")
+@handle
+def history_deploy(name):
+    return jsonify(engine().deploy("history", name, restart=bool(body().get("restart"))))
+
+
+@bp.post("/api/fl/stores/<name>/history/stop")
+@handle
+def history_stop(name):
+    return jsonify(engine().stop(offline.history_job_name(reg().store(name)), savepoint=True))
 
 
 @bp.delete("/api/fl/stores/<name>")
@@ -411,6 +458,41 @@ def feature_stop(store, name):
     return jsonify(engine().stop_feature(store, name, savepoint=body().get("savepoint", True)))
 
 
+@bp.get("/api/fl/stores/<store>/features/<name>/versions")
+@handle
+def feature_versions(store, name):
+    """Every saved definition of the feature, newest first, with the deploys of each."""
+    f = reg().feature(store, name)
+    deps = reg().deployments(sqlgen.job_name(f), limit=200)
+    out = []
+    for v in reg().feature_versions(store, name):
+        out.append({"version": v["version"], "saved_at": v["saved_at"], "definition": v["definition"],
+                    "current": v["version"] == f["version"],
+                    "deployments": [{k: d[k] for k in ("id", "state", "started_at", "job_id")}
+                                    for d in deps if d["version"] == v["version"]]})
+    return jsonify({"versions": out})
+
+
+_profiles = {}
+PROFILE_TTL = 3600
+
+
+@bp.get("/api/fl/stores/<store>/features/<name>/profile")
+@handle
+def feature_profile(store, name):
+    """The feature's columns per day over the last ?days= days (default: the store's
+    profile_days, else 14), from the store's history. Cached for an hour; ?refresh=1."""
+    st = reg().store(store)
+    days = check_profile_days(request.args.get("days"), st.get("profile_days") or 14)
+    key = (store, name, days)
+    hit = _profiles.get(key)
+    if hit and time.time() - hit[0] < PROFILE_TTL and not request.args.get("refresh"):
+        return jsonify({**hit[1], "cached_at": hit[0]})
+    out = engine().profile(store, name, days)
+    _profiles[key] = (time.time(), out)
+    return jsonify({**out, "cached_at": _profiles[key][0]})
+
+
 @bp.get("/api/fl/stores/<store>/features/<name>/deployments/<int:dep_id>")
 @handle
 def feature_deployment(store, name, dep_id):
@@ -465,7 +547,16 @@ def simple_mode(data):
     data = copy.deepcopy(data)
     for s in data.get("sources", []):
         s["materialize"] = None
+    dropped = {(f["store"], o["name"]) for f in data.get("features", []) if (f.get("spec") or {}).get("history")
+               for o in f.get("outputs") or []}
     data["features"] = [f for f in data.get("features", []) if not (f.get("spec") or {}).get("history")]
+    for st in data.get("stores", []):
+        gone = {c for s, c in dropped if s == st["name"]}
+        keep = [e for e in st.get("expressions") or [] if not gone & set(fexpr.names(fexpr.parse(e["expr"])))]
+        dropped |= {(st["name"], e["name"]) for e in st.get("expressions") or [] if e not in keep}
+        st["expressions"] = keep
+    for fs in data.get("feature_sets", []):
+        fs["features"] = [r for r in fs.get("features") or [] if tuple(r.split(".", 1)) not in dropped]
     return data
 
 
@@ -488,6 +579,9 @@ def _graph(kind, a=None, b=None):
     if kind == "feature":
         reg().feature(a, b)
         return graph.build(reg(), [a], focus=(a, b))
+    if kind == "source":
+        reg().source(a)
+        return graph.build(reg(), source=a)
     if kind == "store":
         reg().store(a)
         focus = request.args.get("focus")
@@ -499,6 +593,18 @@ def _graph(kind, a=None, b=None):
 @handle
 def graph_all():
     return jsonify(_graph("all"))
+
+
+@bp.get("/api/fl/graph/source/<name>")
+@handle
+def graph_source(name):
+    return jsonify(_graph("source", name))
+
+
+@bp.get("/api/fl/graph/source/<name>/status")
+@handle
+def graph_source_status(name):
+    return jsonify(graph.status(engine(), _graph("source", name)))
 
 
 @bp.get("/api/fl/graph/store/<store>")
@@ -573,10 +679,13 @@ def graph_feature_status(store, name):
 @bp.get("/api/fl/lake/<kind>/<name>")
 @handle
 def lake_info(kind, name):
-    """Iceberg snapshots of a tiered Fluss table (a source's or a store's): `t$lake$snapshots`."""
+    """Iceberg snapshots of a tiered Fluss table (a source's, a store's or a store's history):
+    `t$lake$snapshots`."""
     if kind == "store":
         st = reg().store(name)
         table = sqlgen.store_table(st)
+    elif kind == "history":
+        table = offline.history_table(reg().store(name))
     else:
         table = sqlgen.fluss_table(reg().source(name))
     db, tbl = table.split(".")[1:]
@@ -596,5 +705,74 @@ def lake_info(kind, name):
 @handle
 def lookup(store, key):
     """The lookup API, through this origin (the browser cannot call :9052 cross-origin)."""
-    r = requests.get(f"{FEATURE_API}/v1/stores/{store}/{key}", timeout=10)
+    r = requests.get(f"{FEATURE_API}/v1/stores/{store}/{key}", params=request.args, headers=_api_key(), timeout=10)
+    return jsonify(r.json() if r.text else {}), r.status_code
+
+
+def _api_key():
+    k = os.environ.get("FEATURE_API_KEY", "").strip()
+    return {"X-API-Key": k} if k else {}
+
+
+@bp.get("/api/fl/lookup-stats/<store>")
+@handle
+def lookup_stats(store):
+    """The Lookup API's live numbers for a store: lookups/s, found %, freshness, checks."""
+    try:
+        r = requests.get(f"{FEATURE_API}/v1/stores/{store}/stats", headers=_api_key(), timeout=5)
+        return jsonify(r.json() if r.text else {}), r.status_code
+    except requests.RequestException as e:
+        return jsonify({"error": f"Lookup API not reachable: {e}"}), 503
+
+
+@bp.get("/api/fl/alerts")
+@handle
+def alerts():
+    return jsonify({"alerts": reg().alerts(int(request.args.get("limit", 50))),
+                    "webhook": bool(os.environ.get("ALERT_WEBHOOK_URL", "").strip())})
+
+
+# ── feature sets ─────────────────────────────────────────────────────────────
+
+@bp.get("/api/fl/sets")
+@handle
+def sets_list():
+    return jsonify({"sets": reg().feature_sets()})
+
+
+@bp.post("/api/fl/sets")
+@handle
+def set_create():
+    return jsonify(reg().save_feature_set(body(), create=True)), 201
+
+
+@bp.get("/api/fl/sets/<name>")
+@handle
+def set_get(name):
+    fs = reg().feature_set(name)
+    fs["versions"] = reg().feature_set_versions(name)
+    return jsonify(fs)
+
+
+@bp.put("/api/fl/sets/<name>")
+@handle
+def set_update(name):
+    b = body()
+    b["name"] = name
+    reg().feature_set(name)
+    return jsonify(reg().save_feature_set(b))
+
+
+@bp.delete("/api/fl/sets/<name>")
+@handle
+def set_delete(name):
+    reg().delete_feature_set(name)
+    return jsonify({"deleted": name})
+
+
+@bp.get("/api/fl/set-lookup/<name>/<path:key>")
+@handle
+def set_lookup(name, key):
+    """The Lookup API's feature-set read, through this origin."""
+    r = requests.get(f"{FEATURE_API}/v1/sets/{name}/{key}", params=request.args, headers=_api_key(), timeout=10)
     return jsonify(r.json() if r.text else {}), r.status_code

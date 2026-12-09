@@ -85,6 +85,71 @@ class RegistryTest(unittest.TestCase):
         other.import_(data)
         self.assertEqual(other.export(), data)
 
+    def test_tags_owner_and_defaults(self):
+        f = copy.deepcopy(self.reg.feature("player_feature_store", "bets_last_10min"))
+        v = f["version"]
+        f["tags"] = "Fraud, #velocity fraud"
+        f["owner"] = " risk-team "
+        f["outputs"][0]["default"] = "0"
+        f["outputs"][0]["expect"] = {"min": 0}
+        saved, _ = self.reg.save_feature(f)
+        self.assertEqual((saved["tags"], saved["owner"], saved["version"]), (["fraud", "velocity"], "risk-team", v))
+        col = {c["name"]: c for c in self.reg.columns("player_feature_store")}["bets_last_10min"]
+        self.assertEqual(col["default_value"], 0)
+        with self.assertRaises(registry.sqlgen.DefinitionError):
+            self.reg.save_feature({**f, "tags": ["Not OK!"]})
+        f["outputs"][0]["default"] = "many"
+        with self.assertRaises(registry.sqlgen.DefinitionError):
+            self.reg.save_feature(f)
+        st = self.reg.store("player_feature_store")
+        self.assertEqual(self.reg.save_store({**st, "max_staleness": "120", "owner": "risk"})["max_staleness"], 120)
+        with self.assertRaises(registry.sqlgen.DefinitionError):
+            self.reg.save_store({**st, "max_staleness": -1})
+        src = self.reg.source("bets")
+        self.assertEqual(self.reg.save_source({**src, "tags": ["betting"], "owner": "data"})["tags"], ["betting"])
+        exported = self.reg.export()
+        self.assertEqual([x for x in exported["features"] if x["name"] == "bets_last_10min"][0]["tags"], ["fraud", "velocity"])
+
+    def test_versions_history(self):
+        versions = self.reg.feature_versions("player_feature_store", "bets_last_10min")
+        self.assertEqual([v["version"] for v in versions], [1])
+        f = copy.deepcopy(self.reg.feature("player_feature_store", "bets_last_10min"))
+        f["spec"]["window"]["size"] = 5
+        self.reg.save_feature(f)
+        f["description"] = "only the description"       # metadata: no new version
+        self.reg.save_feature(f)
+        versions = self.reg.feature_versions("player_feature_store", "bets_last_10min")
+        self.assertEqual([v["version"] for v in versions], [2, 1])
+        self.assertEqual(versions[1]["definition"]["spec"]["window"]["size"], 10)
+        self.assertEqual(versions[0]["definition"]["description"], "only the description")
+        self.reg.delete_feature("player_feature_store", "bets_last_10min")
+        self.assertEqual(self.reg.execute("SELECT COUNT(*) AS n FROM feature_versions WHERE name = %s",
+                                          ["bets_last_10min"])[0]["n"], 0)
+
+    def test_migrates_an_old_registry(self):
+        import sqlite3, tempfile, os
+        path = tempfile.NamedTemporaryFile(suffix=".db", delete=False).name
+        try:
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE stores (name TEXT PRIMARY KEY, database TEXT NOT NULL, key_column TEXT NOT NULL, "
+                        "key_type TEXT NOT NULL, buckets INTEGER NOT NULL, tiering INTEGER NOT NULL, freshness TEXT, "
+                        "description TEXT, created_at TEXT, updated_at TEXT)")
+            con.execute("INSERT INTO stores (name, database, key_column, key_type, buckets, tiering) "
+                        "VALUES ('old', 'db', 'id', 'STRING', 4, 0)")
+            con.commit(); con.close()
+            reg = registry.Registry(f"sqlite:///{path}")
+            self.assertIsNone(reg.store("old")["max_staleness"])
+            self.assertEqual(reg.save_store({**reg.store("old"), "max_staleness": 30})["max_staleness"], 30)
+        finally:
+            os.unlink(path)
+
+    def test_alerts(self):
+        for i in range(3):
+            self.reg.add_alert({"level": "error", "job_name": f"fl-x-{i}", "state": "FAILED", "message": f"m{i}"})
+        a = self.reg.alerts(2)
+        self.assertEqual([x["message"] for x in a], ["m2", "m1"])
+        self.assertIs(a[0]["sent"], False)
+
     def test_deployments(self):
         d = self.reg.add_deployment({"job_name": "j", "kind": "feature", "ref": "s.f", "version": 1,
                                      "script": "x", "state": "SUBMITTED", "job_id": "abc"})
