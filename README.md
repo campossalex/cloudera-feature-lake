@@ -26,7 +26,8 @@ This repo runs separately: once the cluster is up, ssh to the node, clone this r
 The SQL editor on `:8094` has grown into a feature-store application. An admin:
 
 - **registers sources** (`/sources`): Kafka topics in JSON (schema inferred from a sample) or
-  Avro (schema from Schema Registry), Fluss tables, and PostgreSQL / MySQL tables through Flink
+  Avro (schema from the cluster's Cloudera Schema Registry; the demo's `bet_settlements` is
+  Avro), Fluss tables, and PostgreSQL / MySQL tables through Flink
   CDC. A Kafka or CDC source can be **materialized** into a Fluss table by one ingest job,
   optionally **tiered** to Iceberg, so features can replay its history;
 - **defines feature stores** (`/stores`): one Fluss primary-key table each, with a mandatory

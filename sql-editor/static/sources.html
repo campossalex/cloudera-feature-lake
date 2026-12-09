@@ -100,6 +100,12 @@
           </div>
           <label class="chk" style="margin-top:10px"><input type="checkbox" id="mTier"> Tier to Iceberg (history beyond the Fluss retention; union reads)</label>
           <label class="f" style="margin-top:8px;max-width:200px"><span>Freshness</span><input id="mFresh" value="30s"></label>
+          <div class="grid2" style="margin-top:8px">
+            <label class="f"><span>Ingest parallelism</span><input id="mPar" type="number" min="1" max="16" placeholder="1">
+              <small>Subtasks copying the topic: useful up to its partitions (each takes one task slot).</small></label>
+            <label class="f"><span>Checkpoint every (s)</span><input id="mCkpt" type="number" min="1" placeholder="60">
+              <small>Also how often the copy commits to Fluss.</small></label>
+          </div>
         </fieldset>
         <div class="bar">
           <button type="button" id="cancel">Cancel</button>
@@ -157,7 +163,9 @@ function renderList() {
   $("listBox").replaceChildren(h("div.scroll-x", h("table.t", { id: "list" }, h("thead", h("tr", h("th", "Source"), h("th", "Kind"), h("th", "Reads"), h("th", "Schema"), h("th", "Materialized"), h("th", "Feature store"), h("th", "Used by"))),
     h("tbody", shown.map(s => h("tr.click" + (editing === s.name ? ".sel" : ""), { onclick: () => edit(s.name) },
       h("td", h("b", s.name), s.description ? h("span.small.muted", s.description) : null),
-      h("td", kindTag(s.kind), s.format ? [" ", h("span.tag", s.format.toUpperCase())] : null),
+      h("td", kindTag(s.kind), s.format ? [" ", h("span.tag", s.format === "avro"
+        ? { title: `Avro, schema in Cloudera Schema Registry: subject ${s.connection?.subject || s.connection?.topic + "-value"}` } : null,
+        s.format === "avro" ? `AVRO · ${s.connection?.subject || s.connection?.topic + "-value"}` : s.format.toUpperCase())] : null),
       h("td.mono.small", connSummary(s)),
       h("td.small", `${(s.columns || []).length} columns`, s.watermark?.column ? h("div.muted", `event time ${s.watermark.column}`) : null),
       h("td.small", s.materialize ? [h("span.mono", s.relation), h("div", s.materialize.tiering ? h("span.tag.fluss", "tiered") : null, " ", stateBadge(s.ingest_status?.state))] : h("span.muted", "no")),
@@ -238,6 +246,10 @@ function readForm() {
     s.materialize = { database: $("mDb").value.trim() || "sources", table: $("mTable").value.trim() || s.name, buckets: +$("mBuckets").value || 4,
                       tiering: $("mTier").checked, freshness: $("mFresh").value.trim() || "30s" };
     if ($("mBucketKey").value.trim()) s.materialize.bucket_key = $("mBucketKey").value.trim();
+    const rt = {}, p = parseInt($("mPar").value, 10), ck = parseInt($("mCkpt").value, 10);
+    if (p > 1) rt.parallelism = p;
+    if (ck > 0) rt.checkpoint_interval = { size: ck, unit: "SECOND" };
+    if (Object.keys(rt).length) s.materialize.runtime = rt;
   }
   return s;
 }
@@ -252,6 +264,8 @@ function writeForm(s) {
   const m = s.materialize;
   $("mOn").checked = !!m; $("mDb").value = m?.database || "sources"; $("mTable").value = m?.table || ""; $("mBuckets").value = m?.buckets || 4;
   $("mBucketKey").value = m?.bucket_key || ""; $("mTier").checked = !!m?.tiering; $("mFresh").value = m?.freshness || "30s";
+  $("mPar").value = m?.runtime?.parallelism || "";
+  const ck = m?.runtime?.checkpoint_interval; $("mCkpt").value = ck ? ck.size * ({ SECOND: 1, MINUTE: 60, HOUR: 3600, DAY: 86400 }[ck.unit] || 1) : "";
   matVisibility(); changed();
 }
 function matVisibility() { $("mFields").style.opacity = $("mOn").checked ? 1 : .45; $("mTier").disabled = !$("mOn").checked; }

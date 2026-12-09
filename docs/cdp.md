@@ -89,11 +89,14 @@ The tiering service is its own YARN application, not a job in the session.
   WAL forever: drop it with
   `SELECT pg_drop_replication_slot('<slot>')` (list them in `pg_replication_slots`).
   MySQL CDC jobs use a server id derived from the job name.
-- **Avro.** Kafka Avro sources use Flink's `avro-confluent` format against Schema Registry's
-  Confluent-compatible API (`http://<fqdn>:7788/api/v1/confluent`). Producers must write the
-  Confluent wire format (magic byte + schema id), e.g. with Confluent's serializer pointed at
-  that URL. Check that CSA does not ship a native Cloudera Schema Registry format you would
-  rather use before relying on it.
+- **Avro and Schema Registry.**
+  - Kafka Avro sources use the cluster's Cloudera Schema Registry service, through its Confluent-compatible API (`$SCHEMA_REGISTRY_URL/api/v1/confluent`, default `http://<fqdn>:7788`). Flink reads them with its `avro-confluent` format.
+  - Producers must write the Confluent wire format: a 0 byte, the 4-byte schema id, then the Avro binary. Flink SQL can't read Cloudera's own serializer framing.
+  - In the demo, `bet_settlements` is Avro:
+    - `datagen/avro_kafka.py` registers `datagen/schemas/bet_settlement.avsc` under `bet_settlements-value` and writes that framing. The schema has a real `event_ts` timestamp-millis, so no string parsing.
+    - `install.sh` checks that the registry answers.
+    - Schema Registry has a link in the app's sidebar.
+  - To add another Avro topic: register its schema in Schema Registry, then add a Kafka source with format "Avro (Schema Registry)" and its subject. The columns are discovered from the schema.
 - **Registry backups.** `curl :8094/api/fl/export > defs.json` saves every definition;
   `bin/fl.py import defs.json` restores it.
 
@@ -183,6 +186,36 @@ prefixes) for `/v1/config`, and stores the first that answers as `ICEBERG_REST_U
 If you enable the REST Catalog after installing, set `ICEBERG_REST_URI` in
 `/opt/feature-lake/feature-lake.env` (plus `ICEBERG_REST_WAREHOUSE` or `ICEBERG_REST_TOKEN` if
 your endpoint needs them) and rerun `./install.sh`.
+
+## Throughput tuning
+
+**Partitions, buckets and parallelism:**
+- Every topic has 4 partitions, and every Fluss table has 4 buckets (`buckets` of the source or store).
+- A Flink source splits them across its subtasks, so a job reads them in parallel only when its parallelism is above 1. By default every job runs at parallelism 1 and a single subtask reads all 4.
+- The generators key every event by `player_id`, so one player's events stay in one partition, in order. Event time and MATCH_RECOGNIZE rely on that once there are several subtasks.
+
+**Settings for one job** (a feature's **Runtime** section; a source's materialize box for its ingest job):
+
+| Setting | What it changes | When |
+|---|---|---|
+| Parallelism | `parallelism.default` of that job; each subtask takes a task slot | The source can use up to its partitions/buckets; above that, only the operators after the source (aggregation, sink) spread further |
+| State: RocksDB | `state.backend.type = rocksdb`, incremental checkpoints | Large state (long windows × many keys, e.g. `avg_stake_7d` over 3M players): it's off the JVM heap, so no GC stalls |
+| Checkpoint every | `execution.checkpointing.interval` (default 60 s) | Longer: less overhead, more to replay after a failure |
+| State TTL | `table.exec.state.ttl` | Joins and GROUP BY that would otherwise keep every key forever |
+
+**How deploys handle these settings:**
+- A deploy that needs more slots than the session has free is refused with the numbers.
+- Changing only these settings keeps the job's state: the redeploy restores from the savepoint, and Flink rescales keyed state.
+
+**Session-wide settings** (`bin/flink-session.sh`, for an admin):
+- `taskmanager.numberOfTaskSlots` (16): the total parallelism all jobs can use.
+- `taskmanager.memory.process.size` (8 g, one TaskManager).
+- `yarn.containers.vcores`.
+- `heartbeat.timeout` (50 s): a TaskManager that stalls longer is declared lost, and every job on it restarts.
+
+**What the stress test showed** (2500 bets/s, 1600 settlements/s, 3M players, one 16-core node):
+- The node ran out of CPU. The single TaskManager stalled for about 90 s, so all jobs restarted twice.
+- Scale with parallelism and RocksDB only where there's CPU to spare. Otherwise, add nodes or move the generators off the node.
 
 ## Operating it
 

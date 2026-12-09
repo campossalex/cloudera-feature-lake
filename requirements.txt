@@ -3,6 +3,8 @@
 # bin/training_set.py. Installed by bin/services.sh setup.
 flask==3.1.*
 requests==2.32.*
+# Avro values for Kafka (bet_settlements, against Cloudera Schema Registry)
+fastavro==1.10.*
 kafka-python==2.0.*
 psycopg2-binary==2.9.*
 # MySQL CDC sources: schema discovery in the source wizard

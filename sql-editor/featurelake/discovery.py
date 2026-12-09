@@ -206,6 +206,20 @@ def list_topics(bootstrap):
         c.close()
 
 
+def topic_partitions(bootstrap, topic):
+    """The number of partitions of a topic, or None (unreachable, or no such topic)."""
+    from kafka import KafkaConsumer
+    try:
+        c = KafkaConsumer(bootstrap_servers=bootstrap, request_timeout_ms=8000, api_version_auto_timeout_ms=5000)
+    except Exception:
+        return None
+    try:
+        parts = c.partitions_for_topic(topic)
+        return len(parts) if parts else None
+    finally:
+        c.close()
+
+
 # ── Fluss ────────────────────────────────────────────────────────────────────
 
 def discover_fluss(env, database, table=None):

@@ -162,6 +162,17 @@ sudo -u hdfs hdfs dfs -chown "$U" "/user/$U"
 sudo -u hdfs hdfs dfs -chown -R "$U:hadoop" /feature-lake
 ok "/user/$U, /feature-lake/{checkpoints,savepoints}"
 
+# ── Schema Registry ──────────────────────────────────────────────────────────
+# bet_settlements is Avro: the generators register its schema in the cluster's Cloudera
+# Schema Registry service and Flink reads it through the registry's Confluent-compatible API.
+log "Checking Cloudera Schema Registry"
+code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 "$SCHEMA_REGISTRY_URL/api/v1/schemaregistry/schemas" || true)
+case $code in
+  200) ok "Schema Registry at $SCHEMA_REGISTRY_URL" ;;
+  401|403) die "Schema Registry at $SCHEMA_REGISTRY_URL needs authentication (HTTP $code): this install expects the unsecured single-node registry" ;;
+  *) die "Schema Registry not reachable at $SCHEMA_REGISTRY_URL (HTTP ${code:-none}): enable the Schema Registry service in Cloudera Manager, or set SCHEMA_REGISTRY_URL in $FL_HOME/feature-lake.env" ;;
+esac
+
 # ── 5. Kafka topics ──────────────────────────────────────────────────────────
 log "Creating Kafka topics"
 existing=$(kafka-topics --bootstrap-server "$KAFKA_BOOTSTRAP" --list 2>/dev/null || true)

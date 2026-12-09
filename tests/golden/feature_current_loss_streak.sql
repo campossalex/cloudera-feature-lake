@@ -8,7 +8,7 @@ CREATE CATALOG fluss WITH (
   'bootstrap.servers' = 'fluss.example:9123'
 );
 
--- source bet_settlements (kafka, json)
+-- source bet_settlements (kafka, avro)
 CREATE TEMPORARY VIEW bet_settlements_live AS
 SELECT *, PROCTIME() AS proc_time
 FROM fluss.betting.bet_settlements /*+ OPTIONS('scan.startup.mode' = 'latest') */;

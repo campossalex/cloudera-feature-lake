@@ -286,6 +286,7 @@ COMPONENTS = [
     ("Cloudera Manager", "CM_PORT", 7180, "/", "cloudera", "The cluster: services, roles, configuration"),
     ("Hue", "HUE_PORT", 8888, "/", "db", "Impala and Hive SQL over the Iceberg tables"),
     ("SMM", "SMM_PORT", 9991, "/", "kafka", "Streams Messaging Manager: Kafka topics and messages"),
+    ("Schema Registry", "SCHEMA_REGISTRY_PORT", 7788, "/", "schema", "Avro schemas of the Kafka topics (bet_settlements-value)"),
     ("YARN", "YARN_RM_PORT", 8088, "/cluster", "yarn", "The session and the tiering service"),
 ]
 

@@ -27,8 +27,9 @@
 
 -- Without this, every event-time window job lags minutes behind wall clock.
 --
--- Each Kafka topic has 4 partitions and the generators call producer.send() with no
--- key, so records round-robin across all 4. A Flink Kafka source emits the MINIMUM
+-- Each Kafka topic has 4 partitions and the generators key every event by player_id, so
+-- a player's events stay in one partition (in order) and the players spread over the 4.
+-- A Flink Kafka source emits the MINIMUM
 -- watermark across the partitions it is assigned, so ONE quiet partition pins the
 -- watermark for the whole job. login_events is the worst case (one login every
 -- ~10-20 s), so jobD-geo-mismatches would run minutes behind without this.
@@ -138,6 +139,10 @@ CREATE TABLE bets_kafka (
   'topic'                        = 'bets'
 );
 
+-- Avro: the generators register the schema (datagen/schemas/bet_settlement.avsc) in
+-- Cloudera Schema Registry under bet_settlements-value and write the Confluent wire format
+-- (schema id + Avro binary), which 'avro-confluent' reads through the registry's
+-- Confluent-compatible API. event_ts is an Avro timestamp-millis: no parsing needed.
 CREATE TABLE bet_settlements_kafka (
   settlement_id STRING,
   bet_id        STRING,
@@ -145,13 +150,13 @@ CREATE TABLE bet_settlements_kafka (
   outcome       STRING,        -- 'win' | 'loss' | 'void'
   stake         DECIMAL(12,2),
   payout_amount DECIMAL(12,2),
-  event_time    STRING,
-  event_ts      AS TO_TIMESTAMP(event_time, 'yyyy-MM-dd HH:mm:ss.SSS'),
+  event_ts      TIMESTAMP(3),
   WATERMARK FOR event_ts AS event_ts - INTERVAL '5' SECOND
 ) WITH (
   'connector'                    = 'kafka',
-  'format'                       = 'json',
-  'json.ignore-parse-errors'     = 'true',
+  'format'                       = 'avro-confluent',
+  'avro-confluent.url'           = '${SCHEMA_REGISTRY_URL}/api/v1/confluent',
+  'avro-confluent.subject'       = 'bet_settlements-value',
   'properties.bootstrap.servers' = '${KAFKA_BOOTSTRAP}',
   'properties.group.id'          = 'feature-lake.features',
   'scan.startup.mode'            = 'earliest-offset',

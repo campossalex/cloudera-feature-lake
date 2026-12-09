@@ -197,6 +197,38 @@ def discover():
     raise sqlgen.DefinitionError(f"unknown source kind {kind}")
 
 
+@bp.get("/api/fl/runtime-info")
+@handle
+def runtime_info():
+    """What a job's parallelism is measured against: the partitions of the Kafka topics and
+    the buckets of the Fluss tables it reads (?sources=a,b; ?store= for the table it writes),
+    and the Flink session's task slots."""
+    env = engine().env
+    out = {"sources": [], "max_parallelism": sqlgen.MAX_PARALLELISM}
+    for name in filter(None, (request.args.get("sources") or "").split(",")):
+        try:
+            s = reg().source(name)
+        except Exception:
+            continue
+        info = {"name": name, "kind": s["kind"]}
+        if s["kind"] == "kafka":
+            c = s.get("connection") or {}
+            info["partitions"] = discovery.topic_partitions(c.get("bootstrap") or env["kafka_bootstrap"], c.get("topic"))
+        if s.get("materialize"):
+            info["buckets"] = int(s["materialize"].get("buckets") or 4)
+        out["sources"].append(info)
+    if request.args.get("store"):
+        try:
+            out["store_buckets"] = int(reg().store(request.args["store"]).get("buckets") or 4)
+        except Exception:
+            pass
+    try:
+        out["slots_total"], out["slots_free"] = engine().slots()
+    except Exception as e:
+        out["slots_error"] = short_error(str(e))
+    return jsonify(out)
+
+
 @bp.get("/api/fl/topics")
 @handle
 def topics():

@@ -1,0 +1,15 @@
+{
+  "type": "record",
+  "name": "BetSettlement",
+  "namespace": "com.cloudera.featurelake.betting",
+  "doc": "A settled bet: win, loss or void, with stake and payout. Topic bet_settlements, subject bet_settlements-value in Cloudera Schema Registry.",
+  "fields": [
+    {"name": "settlement_id", "type": "string"},
+    {"name": "bet_id",        "type": "string"},
+    {"name": "player_id",     "type": "string"},
+    {"name": "outcome",       "type": "string", "doc": "win | loss | void"},
+    {"name": "stake",         "type": {"type": "bytes", "logicalType": "decimal", "precision": 12, "scale": 2}},
+    {"name": "payout_amount", "type": {"type": "bytes", "logicalType": "decimal", "precision": 12, "scale": 2}},
+    {"name": "event_ts",      "type": {"type": "long", "logicalType": "timestamp-millis"}, "doc": "When the bet was settled (UTC)."}
+  ]
+}

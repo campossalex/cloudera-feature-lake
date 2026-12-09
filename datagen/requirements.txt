@@ -2,3 +2,5 @@ kafka-python
 psycopg2-binary
 faker
 flask
+fastavro
+requests

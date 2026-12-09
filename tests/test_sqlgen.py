@@ -220,6 +220,49 @@ class Generation(unittest.TestCase):
         self.assertTrue(select.endswith(") LIMIT 5"))
         self.assertIn("CREATE TEMPORARY VIEW bets_live", setup)
 
+    def test_runtime_settings(self):
+        f = copy.deepcopy(self.features["avg_stake_7d"])
+        f["spec"]["runtime"] = {"parallelism": 4, "state_backend": "rocksdb",
+                                "checkpoint_interval": {"size": 2, "unit": "MINUTE"}, "state_ttl": {"size": 1, "unit": "HOUR"}}
+        script = sqlgen.feature_script(self.store, f, self.sources, ENV)
+        self.assertIn("-- runtime\nSET 'parallelism.default' = '4';\nSET 'state.backend.type' = 'rocksdb';\n"
+                      "SET 'state.backend.incremental' = 'true';\nSET 'execution.checkpointing.interval' = '2 min';\n"
+                      "SET 'table.exec.state.ttl' = '1 h';\n", script)
+        # Only the runtime differs: the same query, so a redeploy keeps the state.
+        plain = sqlgen.feature_script(self.store, self.features["avg_stake_7d"], self.sources, ENV)
+        self.assertNotIn("-- runtime", plain)
+        self.assertEqual(sqlgen.without_runtime(script), plain)
+        # The preview never carries them.
+        setup, _ = sqlgen.preview_query(self.store, f, self.sources, ENV, 5)
+        self.assertNotIn("parallelism.default", setup)
+
+    def test_ingest_runtime(self):
+        s = copy.deepcopy(self.sources["bets"])
+        s["materialize"]["runtime"] = {"parallelism": 4, "state_backend": "rocksdb",
+                                       "checkpoint_interval": {"size": 30, "unit": "SECOND"}}
+        script = sqlgen.ingest_script(s, ENV)
+        self.assertIn("SET 'parallelism.default' = '4';\nSET 'execution.checkpointing.interval' = '30 s';", script)
+        self.assertNotIn("state.backend", script)          # an ingest job has no state to tune
+        self.assertEqual(sqlgen.without_runtime(script), sqlgen.ingest_script(self.sources["bets"], ENV))
+
+    def test_runtime_rejects_bad_values(self):
+        for rt in ({"parallelism": 0}, {"parallelism": 99}, {"parallelism": "x"}, {"state_backend": "memory"},
+                   {"checkpoint_interval": {"size": 0, "unit": "SECOND"}}, {"state_ttl": {"size": 1, "unit": "WEEK"}}):
+            with self.assertRaises(sqlgen.DefinitionError, msg=rt):
+                sqlgen.runtime_sets(rt)
+        self.assertEqual(sqlgen.runtime_sets(None), "")
+        self.assertEqual(sqlgen.parallelism({}), 1)
+
+    def test_settlements_are_avro(self):
+        ddl = sqlgen.source_ddl(self.sources["bet_settlements"], "job", ENV)
+        self.assertIn("'format'                       = 'avro-confluent'", ddl)
+        self.assertIn("'avro-confluent.subject'       = 'bet_settlements-value'", ddl)
+        self.assertIn("event_ts TIMESTAMP(3),", ddl)
+        self.assertNotIn("TO_TIMESTAMP", ddl)
+        # The Fluss table keeps the columns the features read.
+        cols = [c["name"] for c in sqlgen.physical_columns(self.sources["bet_settlements"])]
+        self.assertEqual(cols, ["settlement_id", "bet_id", "player_id", "outcome", "stake", "payout_amount", "event_ts"])
+
     def test_rejects_bad_identifiers(self):
         with self.assertRaises(sqlgen.DefinitionError):
             sqlgen.check_ident("drop table;")

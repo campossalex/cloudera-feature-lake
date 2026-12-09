@@ -15,8 +15,7 @@ CREATE TEMPORARY TABLE src_bet_settlements (
   outcome STRING,
   stake DECIMAL(12,2),
   payout_amount DECIMAL(12,2),
-  event_time STRING,
-  event_ts AS TO_TIMESTAMP(event_time, 'yyyy-MM-dd HH:mm:ss.SSS'),
+  event_ts TIMESTAMP(3),
   WATERMARK FOR event_ts AS event_ts - INTERVAL '5' SECOND
 ) WITH (
   'connector'                    = 'kafka',
@@ -24,8 +23,9 @@ CREATE TEMPORARY TABLE src_bet_settlements (
   'properties.bootstrap.servers' = 'kafka.example:9092',
   'properties.group.id'          = 'feature-lake.fl-ingest-bet_settlements',
   'scan.startup.mode'            = 'earliest-offset',
-  'format'                       = 'json',
-  'json.ignore-parse-errors'     = 'true'
+  'format'                       = 'avro-confluent',
+  'avro-confluent.url'           = 'http://sr.example:7788/api/v1/confluent',
+  'avro-confluent.subject'       = 'bet_settlements-value'
 );
 
 SET 'pipeline.name' = 'fl-ingest-bet_settlements';

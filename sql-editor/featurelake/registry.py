@@ -170,6 +170,9 @@ class Registry:
             m.setdefault("table", src["name"])
             m.setdefault("buckets", 4)
             sqlgen.check_ident(m.get("database"), "materialize database")
+            if not m.get("runtime"):
+                m.pop("runtime", None)
+            sqlgen.runtime_sets(m.get("runtime"), ingest=True)      # validates it
         row["created_at"] = (old or {}).get("created_at") or now()
         row["updated_at"] = now()
         self._put("sources", row, ["name"])

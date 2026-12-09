@@ -19,9 +19,9 @@
       "materialize": {"database": "betting", "table": "bets", "tiering": true, "freshness": "30s", "buckets": 4, "bucket_key": "player_id"}
     },
     {
-      "name": "bet_settlements", "kind": "kafka", "format": "json",
-      "description": "Every settled bet: win, loss or void, with stake and payout.",
-      "connection": {"topic": "bet_settlements", "startup": "earliest"},
+      "name": "bet_settlements", "kind": "kafka", "format": "avro",
+      "description": "Every settled bet: win, loss or void, with stake and payout. Avro, its schema in Cloudera Schema Registry (subject bet_settlements-value).",
+      "connection": {"topic": "bet_settlements", "startup": "earliest", "subject": "bet_settlements-value"},
       "columns": [
         {"name": "settlement_id", "type": "STRING"},
         {"name": "bet_id", "type": "STRING"},
@@ -29,8 +29,7 @@
         {"name": "outcome", "type": "STRING"},
         {"name": "stake", "type": "DECIMAL(12,2)"},
         {"name": "payout_amount", "type": "DECIMAL(12,2)"},
-        {"name": "event_time", "type": "STRING", "materialize": false},
-        {"name": "event_ts", "type": "TIMESTAMP(3)", "expr": "TO_TIMESTAMP(event_time, 'yyyy-MM-dd HH:mm:ss.SSS')"}
+        {"name": "event_ts", "type": "TIMESTAMP(3)"}
       ],
       "watermark": {"column": "event_ts", "delay_seconds": 5},
       "materialize": {"database": "betting", "table": "bet_settlements", "tiering": true, "freshness": "30s", "buckets": 4, "bucket_key": "player_id"}

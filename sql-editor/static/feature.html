@@ -45,6 +45,9 @@
   /* Title: "<store> → <feature>", the store a link back to it. */
   h1 .fl-storelink { color: var(--info); font-weight: 500; text-decoration: none; }
   h1 .fl-storelink:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+  #rtBox > summary { cursor: pointer; font-size: 13px; }
+  #rtBox > summary #rtSum { font-weight: 600; }
+  #rtInfo { margin-top: 8px; }
   h1 .fl-feat { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   h1 .fl-arrow { color: var(--muted); font-weight: 400; }
 </style>
@@ -156,6 +159,25 @@
           </fieldset>
         </div>
 
+        <fieldset id="rtField">
+          <legend>Runtime</legend>
+          <details id="rtBox">
+            <summary><span id="rtSum">parallelism 1 · heap state · session checkpoints</span> <span class="muted small">(throughput: click to tune)</span></summary>
+            <div class="grid2" style="margin-top:10px">
+              <label class="f"><span>Parallelism</span><input id="rtPar" type="number" min="1" max="16" placeholder="1">
+                <small>Subtasks per operator; each takes one task slot.</small></label>
+              <label class="f"><span>State</span><select id="rtState"><option value="">heap (default)</option><option value="rocksdb">RocksDB (large state)</option></select>
+                <small>RocksDB keeps state off the JVM heap: no GC stalls with long windows over many keys.</small></label>
+              <label class="f"><span>Checkpoint every</span><span class="row" style="gap:6px;flex-wrap:nowrap"><input id="rtCkpt" type="number" min="1" placeholder="60" style="width:80px"><select id="rtCkptU"></select></span>
+                <small>Longer: less overhead, more to replay after a failure.</small></label>
+              <label class="f"><span>State TTL</span><span class="row" style="gap:6px;flex-wrap:nowrap"><input id="rtTtl" type="number" min="1" placeholder="none" style="width:80px"><select id="rtTtlU"></select></span>
+                <small>Drops state not touched for this long: joins and GROUP BY. OVER windows clean up themselves.</small></label>
+            </div>
+            <div id="rtInfo" class="hint"></div>
+            <div id="rtWarn" class="warnline"></div>
+          </details>
+        </fieldset>
+
         <div class="bar">
           <button type="button" id="btnValidate" title="Plan the job (EXPLAIN): checks SQL, sources and types without running it">Validate</button>
           <button type="button" id="btnPreview" title="Run the query for up to 20 s and show the first rows">Preview rows</button>
@@ -232,7 +254,10 @@ function readForm() {
     f.sources = [...$("xSources").selectedOptions].map(o => o.value);
     f.outputs = readOuts($("xOutputs").tBodies[0], false);
     const xd = $("xDirect").checked ? directable(f.sources) : [];
-    if (xd.length) f.spec = { direct: xd };
+    const rt = readRuntime(), spec = {};
+    if (xd.length) spec.direct = xd;
+    if (rt) spec.runtime = rt;
+    if (Object.keys(spec).length) f.spec = spec;
     return f;
   }
   const spec = { template: tpl, source: $("wSource").value };
@@ -258,8 +283,80 @@ function readForm() {
     const d = directable([spec.source, ...(spec.joins || []).map(j => j.source)]);
     if (d.length) spec.direct = d;
   }
+  const rt = readRuntime();
+  if (rt) spec.runtime = rt;
   f.spec = spec;
   return f;
+}
+// spec.runtime: only what differs from the session defaults (parallelism 1, heap state,
+// the session's checkpoint interval, no TTL); null when nothing does.
+function readRuntime() {
+  const rt = {}, p = parseInt($("rtPar").value, 10);
+  if (p > 1) rt.parallelism = p;
+  if ($("rtState").value) rt.state_backend = $("rtState").value;
+  if (+$("rtCkpt").value > 0) rt.checkpoint_interval = unitPair("rtCkpt", "rtCkptU");
+  if (+$("rtTtl").value > 0) rt.state_ttl = unitPair("rtTtl", "rtTtlU");
+  return Object.keys(rt).length ? rt : null;
+}
+function writeRuntime(rt = {}) {
+  $("rtPar").value = rt.parallelism || "";
+  $("rtState").value = rt.state_backend || "";
+  $("rtCkpt").value = rt.checkpoint_interval?.size || ""; $("rtCkptU").value = rt.checkpoint_interval?.unit || "SECOND";
+  $("rtTtl").value = rt.state_ttl?.size || ""; $("rtTtlU").value = rt.state_ttl?.unit || "HOUR";
+  $("rtBox").open = !!Object.keys(rt).length;
+  runtimeSummary();
+}
+const U = { SECOND: "s", MINUTE: "min", HOUR: "h", DAY: "d" };
+function runtimeSummary() {
+  const rt = readRuntime() || {};
+  $("rtSum").textContent = [`parallelism ${rt.parallelism || 1}`, rt.state_backend === "rocksdb" ? "RocksDB state" : "heap state",
+    rt.checkpoint_interval ? `checkpoint every ${rt.checkpoint_interval.size} ${U[rt.checkpoint_interval.unit]}` : "session checkpoints",
+    rt.state_ttl ? `state TTL ${rt.state_ttl.size} ${U[rt.state_ttl.unit]}` : null].filter(Boolean).join(" · ");
+  runtimeWarn();
+}
+// What the parallelism is measured against: the sources' partitions/buckets and the free slots.
+let rtInfo = null, rtTimer, rtKey = "";
+function readSources() {
+  return mode === "sql" ? [...$("xSources").selectedOptions].map(o => o.value)
+    : [$("wSource").value, ...[...$("joins").tBodies[0].rows].map(r => r.querySelector("select")?.value)].filter(Boolean);
+}
+function refreshRuntimeInfo() {
+  const names = [...new Set(readSources())], key = names.join(",");
+  if (key === rtKey && rtInfo) return runtimeWarn();
+  rtKey = key; clearTimeout(rtTimer);
+  rtTimer = setTimeout(async () => {
+    try { rtInfo = await GET(`/api/fl/runtime-info?sources=${encodeURIComponent(key)}&store=${encodeURIComponent(STORE)}`); }
+    catch (e) { rtInfo = null; $("rtInfo").textContent = ""; return; }
+    runtimeWarn();
+  }, 300);
+}
+// Subtasks that can read a source in parallel: a Fluss table's buckets, or a Kafka topic's
+// partitions when the feature reads the topic itself; a CDC source has one reader.
+function readUnits(si, f) {
+  const direct = (f.spec?.direct || []).includes(si.name);
+  if (si.kind === "kafka" && (direct || !si.buckets)) return { n: si.partitions, what: "partitions" };
+  if (si.buckets) return { n: si.buckets, what: "buckets" };
+  if (si.kind === "fluss") return { n: null, what: "buckets" };
+  return { n: 1, what: "reader (CDC)" };
+}
+function runtimeWarn() {
+  if (!rtInfo) return;
+  const f = readForm(), p = (f.spec?.runtime || {}).parallelism || 1;
+  const parts = rtInfo.sources.map(si => {
+    const u = readUnits(si, f);
+    const extra = si.kind === "kafka" && si.buckets && u.what === "buckets" && si.partitions ? ` (its topic: ${si.partitions} partitions)` : "";
+    return `reads ${si.name}: ${u.n ?? "?"} ${u.what}${extra}`;
+  });
+  if (rtInfo.store_buckets) parts.push(`writes ${STORE}: ${rtInfo.store_buckets} buckets`);
+  const own = !IS_NEW && feat?.status?.state === "RUNNING" ? ((feat.spec?.runtime || {}).parallelism || 1) : 0;
+  const free = rtInfo.slots_free != null ? rtInfo.slots_free + own : null;
+  if (free != null) parts.push(`Flink session: ${free} of ${rtInfo.slots_total} slots free${own ? " (counting this job's)" : ""}`);
+  $("rtInfo").textContent = parts.join(" · ").replace(/^./, c => c.toUpperCase());
+  const warns = [];
+  if (free != null && p > free) warns.push(`Needs ${p} slots, ${free} free: the deploy will be refused. Lower the parallelism or stop another job.`);
+  const maxRead = Math.max(0, ...rtInfo.sources.map(si => readUnits(si, f).n || 0));
+  if (maxRead && p > maxRead) warns.push(`The sources can be read by at most ${maxRead} subtasks: above that, the extra ones only help the operators after the source (the aggregation, the sink).`);
+  $("rtWarn").textContent = warns.join(" ");
 }
 // Kafka sources materialized into Fluss: the ones a feature may read straight from the topic.
 const canDirect = n => sources[n]?.kind === "kafka" && !!sources[n]?.materialize;
@@ -275,6 +372,7 @@ function writeForm(f) {
     cm.setValue(f.sql || "");
     [...$("xSources").options].forEach(o => o.selected = (f.sources || []).includes(o.value));
     $("xDirect").checked = !!(f.spec?.direct || []).length; xSourcesChanged();
+    writeRuntime(f.spec?.runtime);
     $("xOutputs").tBodies[0].replaceChildren(); (f.outputs || []).forEach(o => outRow($("xOutputs").tBodies[0], o, false));
     return;
   }
@@ -283,6 +381,7 @@ function writeForm(f) {
   $("wSource").value = s.source || $("wSource").value;
   $("wFilter").value = s.filter || "";
   $("wDirect").checked = !!(s.direct || []).length;
+  writeRuntime(s.runtime);
   if (s.template === "latest") {
     $("wAlias").value = s.alias || "s"; $("wKey").value = s.key || "";
     $("joins").tBodies[0].replaceChildren(); (s.joins || []).forEach(joinRow);
@@ -378,6 +477,7 @@ function suggestOutName() {
 let genTimer, genSeq = 0, lastScript = "";
 function changed() {
   dirty = true;
+  runtimeSummary(); refreshRuntimeInfo();
   clearTimeout(genTimer);
   genTimer = setTimeout(generate, 350);
 }
@@ -497,7 +597,8 @@ async function loadFeature() {
     sources = Object.fromEntries(all.map(s => [s.name, s]));
   } catch (e) { $("title").textContent = "Error"; $("statusline").replaceChildren(h("span.error", e.message)); return; }
   fill($("aFn"), cfg.functions || ["COUNT", "SUM", "AVG", "MIN", "MAX", "COUNT_DISTINCT"], "COUNT");
-  for (const id of ["aUnit", "rSlideU", "rSizeU"]) fill($(id), cfg.units || ["SECOND", "MINUTE", "HOUR", "DAY"]);
+  for (const id of ["aUnit", "rSlideU", "rSizeU", "rtCkptU", "rtTtlU"]) fill($(id), cfg.units || ["SECOND", "MINUTE", "HOUR", "DAY"]);
+  $("rtCkptU").value = "SECOND"; $("rtTtlU").value = "HOUR";
   $("aUnit").value = "MINUTE"; $("rSlideU").value = "SECOND"; $("rSizeU").value = "MINUTE";
   fill($("aType"), TYPES, "BIGINT");
   fill($("wSource"), Object.values(sources).map(s => [s.name, `${s.name} (${kindLabel(s.kind)})`]));
@@ -508,12 +609,14 @@ async function loadFeature() {
     $("wKey").placeholder = `s.${storeDef.key_column}`;
     setTpl("window_agg", false); sourceChanged(false); argOptions(); suggestOutName(); resetVisibility();
     generate(); dirty = false;
+    runtimeSummary(); refreshRuntimeInfo();
   } else {
     try { await loadFeature(); } catch (e) { setTitle(NAME); $("statusline").replaceChildren(h("span.error", e.message)); return; }
     writeForm(feat);
     diagram.load();
     if (feat.script) { lastScript = feat.script; CodeMirror.runMode(feat.script, "text/x-flinksql", $("gen")); }
     dirty = false;
+    refreshRuntimeInfo();
     setInterval(() => { if (!document.hidden) loadFeature().catch(() => {}); }, 10000);
   }
 })();

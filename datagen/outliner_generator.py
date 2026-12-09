@@ -24,6 +24,8 @@ from faker import Faker
 from flask import Flask, Response, jsonify
 from kafka import KafkaProducer
 
+from avro_kafka import AvroValues, money, now_millis
+
 fake = Faker()
 app  = Flask(__name__)
 
@@ -35,6 +37,7 @@ BOOTSTRAP     = config["KAFKA"]["bootstrap_servers"]
 T_BETS        = config["KAFKA"]["topic_bets"]
 T_SETTLEMENTS = config["KAFKA"]["topic_settlements"]
 T_LOGINS      = config["KAFKA"]["topic_logins"]
+SCHEMA_REGISTRY = config["KAFKA"]["schema_registry_url"]
 
 PG_HOST = config["POSTGRES"]["host"]
 PG_PORT = int(config["POSTGRES"]["port"])
@@ -47,7 +50,12 @@ _log_listeners: list[queue.Queue] = []
 _log_lock       = threading.Lock()
 _running: dict[str, bool] = {k: False for k in ["BOT", "GEO", "STREAK", "SPIKE"]}
 
-producer = None  # initialised in main()
+producer = None         # initialised in main()
+settlement_avro = None  # Avro serializer of bet_settlements, registered in main()
+
+
+def to_json(v):
+    return json.dumps(v, default=str).encode("utf-8")
 
 
 def _broadcast(msg: str):
@@ -73,7 +81,7 @@ def new_bet_id():
 
 def send_bet(player_id, amount, bet_type, sport, odds):
     bid = new_bet_id()
-    producer.send(T_BETS, value={
+    producer.send(T_BETS, key=player_id, value=to_json({
         "bet_id":     bid,
         "player_id":  player_id,
         "amount":     amount,
@@ -81,25 +89,25 @@ def send_bet(player_id, amount, bet_type, sport, odds):
         "sport":      sport,
         "odds":       odds,
         "event_time": now_str(),
-    })
+    }))
     log(f"  [BET]  {bid}  player={player_id}  {bet_type}  {sport}  £{amount}  @{odds}")
     return bid
 
 def send_settlement(player_id, bid, stake, outcome):
     payout = round(stake * random.uniform(1.5, 3.0), 2) if outcome == "win" else 0.00
-    producer.send(T_SETTLEMENTS, value={
+    producer.send(T_SETTLEMENTS, key=player_id, value=settlement_avro({
         "settlement_id": "SET-" + uuid.uuid4().hex[:10].upper(),
         "bet_id":        bid,
         "player_id":     player_id,
         "outcome":       outcome,
-        "stake":         stake,
-        "payout_amount": payout,
-        "event_time":    now_str(),
-    })
+        "stake":         money(stake),
+        "payout_amount": money(payout),
+        "event_ts":      now_millis(),
+    }))
     log(f"  [SET]  {bid} → {outcome}  payout=£{payout}")
 
 def send_login(player_id, country):
-    producer.send(T_LOGINS, value={
+    producer.send(T_LOGINS, key=player_id, value=to_json({
         "event_id":    "LOG-" + uuid.uuid4().hex[:10].upper(),
         "player_id":   player_id,
         "session_id":  "SES-" + uuid.uuid4().hex[:8].upper(),
@@ -107,7 +115,7 @@ def send_login(player_id, country):
         "ip_address":  fake.ipv4_public(),
         "country":     country,
         "event_time":  now_str(),
-    })
+    }))
     log(f"  [LOG]  player={player_id}  country={country}")
 
 
@@ -430,8 +438,10 @@ def main():
     global producer
     producer = KafkaProducer(
         bootstrap_servers=BOOTSTRAP,
-        value_serializer=lambda v: json.dumps(v, default=str).encode("utf-8"),
+        key_serializer=str.encode,   # keyed by player_id: a player's events stay in one partition
     )
+    global settlement_avro
+    settlement_avro = AvroValues(SCHEMA_REGISTRY, T_SETTLEMENTS, "bet_settlement.avsc")
     seed_outliners()
     print(f"Outliner UI ready at http://0.0.0.0:9050")
     app.run(host="0.0.0.0", port=9050, threaded=True)

@@ -68,6 +68,33 @@ class Engine:
                 self.jobs_cache = {"at": time.time(), "jobs": [], "error": str(e)}
         return self.jobs_cache["jobs"]
 
+    def slots(self):
+        """(total, available) task slots of the Flink session."""
+        o = flink("GET", "/overview")
+        return int(o.get("slots-total", 0)), int(o.get("slots-available", 0))
+
+    def job_slots(self, jid):
+        """Slots a running job holds: its widest operator (slot sharing puts one subtask of
+        every operator in a slot)."""
+        try:
+            return max((v.get("parallelism", 1) for v in flink("GET", f"/jobs/{jid}").get("vertices", [])), default=1)
+        except (GatewayError, requests.RequestException):
+            return 1
+
+    def check_slots(self, name, runtime, live):
+        """Refuse a deployment whose parallelism the session can't host, instead of a job
+        that waits for slots and fails after the resource timeout."""
+        need = sqlgen.parallelism(runtime)
+        try:
+            total, free = self.slots()
+        except (GatewayError, requests.RequestException):
+            return   # Flink unreachable: the submission says so itself
+        if live:
+            free += self.job_slots(live["jid"])
+        if need > free:
+            raise EngineError(f"{name} needs {need} task slots (parallelism {need}) but the Flink session has "
+                              f"{free} free of {total}: lower its parallelism, or stop another job")
+
     def active_job(self, name):
         live = [j for j in self.flink_jobs(0) if j["name"] == name and j["state"] in ACTIVE]
         return max(live, key=lambda j: j.get("start-time", 0)) if live else None
@@ -197,15 +224,19 @@ class Engine:
                         self.ensure_materialized(s)
                 self.ensure_store(store_name)
                 script = self.feature_script(store_name, fname, feature)
+                runtime = sqlgen.feature_runtime(feature)
             elif kind == "ingest":
                 src = self.reg.source(ref)
                 if not sqlgen.is_materialized(src):
                     raise EngineError(f"source {ref} is not materialized into Fluss: nothing to ingest")
                 self.ensure_materialized(ref)
                 script = sqlgen.ingest_script(src, self.env)
+                runtime = sqlgen.ingest_runtime(src)
                 # A changed source definition is a new version: it starts without the old
-                # state, and resumes from the Kafka offsets committed under its group.
-                name, version = sqlgen.ingest_job_name(src), zlib.crc32(script.encode()) & 0x7FFFFFFF
+                # state, and resumes from the Kafka offsets committed under its group. Its
+                # runtime settings (parallelism, checkpoints) don't make a new version.
+                name = sqlgen.ingest_job_name(src)
+                version = zlib.crc32(sqlgen.without_runtime(script).encode()) & 0x7FFFFFFF
             else:
                 raise EngineError(f"unknown job kind {kind}")
 
@@ -216,10 +247,17 @@ class Engine:
                     return {"job_name": name, "job_id": live["jid"], "skipped": "already running"}
                 if not restart:
                     raise EngineError(f"{name} is running an older version: stop it or redeploy")
+                self.check_slots(name, runtime, live)    # before stopping it: its slots count as free
                 self.stop(name, savepoint=True)
                 last = self.reg.latest_deployment(name)
+            else:
+                self.check_slots(name, runtime, None)
             path = None
-            if restore == "auto" and last and last.get("version") == version:
+            # Same version, or only the runtime settings changed (e.g. a new parallelism):
+            # resume from the last savepoint or checkpoint.
+            same = last and (last.get("version") == version or
+                             (last.get("script") and sqlgen.without_runtime(last["script"]) == sqlgen.without_runtime(script)))
+            if restore == "auto" and same:
                 path = last.get("savepoint") or last.get("checkpoint")
             elif restore not in ("auto", None):
                 path = restore

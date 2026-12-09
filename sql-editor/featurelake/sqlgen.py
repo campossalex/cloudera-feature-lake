@@ -497,6 +497,73 @@ def expert(store, feature):
     return [insert_into(store, feature, sql)], False
 
 
+# ── runtime (throughput) settings of one job ─────────────────────────────────
+
+MAX_PARALLELISM = 16          # the session's slots (taskmanager.numberOfTaskSlots)
+STATE_BACKENDS = ("hashmap", "rocksdb")
+_DURATION_UNIT = {"SECOND": "s", "MINUTE": "min", "HOUR": "h", "DAY": "d"}
+
+
+def duration(d, what):
+    """{size, unit} → a Flink duration string such as '5 min'."""
+    if not isinstance(d, dict):
+        raise DefinitionError(f"invalid {what} {d!r}: expected {{size, unit}}")
+    interval(d.get("size"), d.get("unit", "SECOND"))          # validates both
+    return f"{int(d['size'])} {_DURATION_UNIT[str(d.get('unit', 'SECOND')).upper().rstrip('S')]}"
+
+
+def parallelism(runtime):
+    p = (runtime or {}).get("parallelism")
+    if p in (None, ""):
+        return 1
+    try:
+        p = int(p)
+    except (TypeError, ValueError):
+        raise DefinitionError(f"invalid parallelism {p!r}")
+    if not 1 <= p <= MAX_PARALLELISM:
+        raise DefinitionError(f"parallelism must be between 1 and {MAX_PARALLELISM}, not {p}")
+    return p
+
+
+def runtime_sets(runtime, ingest=False):
+    """The SET statements a job's runtime settings add to its script ("" when none):
+    parallelism, state backend, checkpoint interval, state TTL (an ingest job has no state
+    to tune, so only the first and the third apply)."""
+    rt = runtime or {}
+    out = []
+    if rt.get("parallelism") not in (None, ""):
+        out.append(f"SET 'parallelism.default' = '{parallelism(rt)}';")
+    sb = rt.get("state_backend")
+    if sb and not ingest:
+        if sb not in STATE_BACKENDS:
+            raise DefinitionError(f"invalid state backend {sb!r}: one of {', '.join(STATE_BACKENDS)}")
+        out.append(f"SET 'state.backend.type' = '{sb}';")
+        if sb == "rocksdb":
+            out.append("SET 'state.backend.incremental' = 'true';")
+    if rt.get("checkpoint_interval"):
+        out.append(f"SET 'execution.checkpointing.interval' = {lit(duration(rt['checkpoint_interval'], 'checkpoint interval'))};")
+    if rt.get("state_ttl") and not ingest:
+        out.append(f"SET 'table.exec.state.ttl' = {lit(duration(rt['state_ttl'], 'state TTL'))};")
+    return ("-- runtime\n" + "\n".join(out) + "\n") if out else ""
+
+
+_RUNTIME_BLOCK = re.compile(r"-- runtime\n(?:SET [^\n]*\n)+\n?")
+
+
+def without_runtime(script):
+    """A job script minus its runtime block: two scripts that differ only there run the
+    same query, so a redeploy can carry the state over (Flink rescales keyed state)."""
+    return _RUNTIME_BLOCK.sub("", script or "")
+
+
+def feature_runtime(feature):
+    return (feature.get("spec") or {}).get("runtime") or {}
+
+
+def ingest_runtime(source):
+    return (source.get("materialize") or {}).get("runtime") or {}
+
+
 def session_prelude(env):
     return ("SET 'table.exec.source.idle-timeout' = '5 s';\n"
             "SET 'table.local-time-zone' = 'UTC';\n\n"
@@ -544,6 +611,9 @@ def feature_script(store, feature, sources, env):
     inserts, views = feature_inserts(store, feature, sources)
     parts = [f"-- Feature {feature['name']} of {store_table(store)} ({feature.get('mode', 'wizard')} mode)\n",
              session_prelude(env)]
+    rt = runtime_sets(feature_runtime(feature))
+    if rt:
+        parts.append(rt)
     for n in used:
         src = sources[n]
         how = ", straight from Kafka" if reads_direct(feature, src) else ""
@@ -562,6 +632,7 @@ def ingest_script(source, env):
     return "\n".join([
         f"-- Materialize source {source['name']} into {fluss_table(source)}\n",
         session_prelude(env),
+        *([rt] if (rt := runtime_sets(ingest_runtime(source), ingest=True)) else []),
         source_ddl(source, name, env),
         f"SET 'pipeline.name' = {lit(name)};\n",
         ingest_insert(source),
