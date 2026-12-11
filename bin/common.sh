@@ -33,10 +33,11 @@ INFERENCE_PORT=${INFERENCE_PORT:-9051}
 PG_PORT=${PG_PORT:-5433}
 PG_HOST=${PG_HOST:-$FQDN}
 FEATURE_API_PORT=${FEATURE_API_PORT:-9052}
+MCP_PORT=${MCP_PORT:-9053}
 SCHEMA_REGISTRY_URL=${SCHEMA_REGISTRY_URL:-http://$FQDN:7788}
 # The feature-store registry (bin/postgres.sh creates the database, the app its tables).
 FEATURELAKE_DB=${FEATURELAKE_DB:-postgresql://root:admin1@$PG_HOST:$PG_PORT/featurelake}
-export FEATURE_API_PORT SCHEMA_REGISTRY_URL FEATURELAKE_DB
+export FEATURE_API_PORT MCP_PORT SCHEMA_REGISTRY_URL FEATURELAKE_DB
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()   { printf '    \033[32mok\033[0m %s\n' "$*"; }

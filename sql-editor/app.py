@@ -295,6 +295,7 @@ COMPONENTS = [
     ("Flink Web UI", "FLINK_REST_PORT", 18081, "/", "flink", "Running jobs, checkpoints, exceptions"),
     ("Grafana", "GRAFANA_PORT", 3000, "/", "chart", "Feature freshness, scores and job metrics"),
     ("Lookup API", "FEATURE_API_PORT", 9052, "/", "api", "GET /v1/stores/<store>/<key>"),
+    ("MCP server", "MCP_PORT", 9053, "/health", "api", "Features and operations as tools for LLM agents: /mcp"),
     ("Outlier generator", "OUTLIERS_PORT", 9050, "/", "bolt", "Fire BOT, GEO and SPIKE players"),
     ("Inference API", "INFERENCE_PORT", 9051, "/ui", "score", "Live risk scores of the betting demo"),
     ("Homepage", "HOMEPAGE_PORT", 8000, "/", "home", "Every URL of the demo"),

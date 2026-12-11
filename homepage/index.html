@@ -384,6 +384,11 @@
         <p><code>GET /v1/stores/&lt;store&gt;/&lt;key&gt;</code> and batch <code>POST …/lookup</code>: every feature store, served from Fluss by its key.</p>
         <div class="meta"><span class="status">checking</span><span class="addr"></span></div>
       </div>
+      <div class="card" data-port="9053">
+        <div class="top"><a data-port="9053" data-path="/health" href="#">MCP server</a><span class="lab">Agents</span></div>
+        <p>The feature store as tools for LLM agents (Claude Code, Claude Desktop): serve features and feature sets, search the catalog, trace lineage, check health. Endpoint <code>/mcp</code>.</p>
+        <div class="meta"><span class="status">checking</span><span class="addr"></span></div>
+      </div>
       <div class="card" data-port="8094">
         <div class="top"><a data-port="8094" data-path="/" href="#">SQL Editor</a><span class="lab">Steps 1–7</span></div>
         <p>Run Flink SQL against the SQL Gateway, with every file in <code>flink_sql/</code> in the examples menu. Streaming results stay live until you cancel them.</p>
@@ -464,6 +469,7 @@
           <tr><td>Flink REST / Web UI</td><td><code class="host" data-port="18081" data-scheme="http://"></code></td><td><code class="fqdn" data-port="18081" data-scheme="http://"></code></td><td>none</td></tr>
           <tr><td>Inference API</td><td><code class="host" data-port="9051" data-scheme="http://"></code></td><td><code class="fqdn" data-port="9051" data-scheme="http://"></code></td><td>none</td></tr>
           <tr><td>Feature lookup API</td><td><code class="host" data-port="9052" data-scheme="http://"></code></td><td><code class="fqdn" data-port="9052" data-scheme="http://"></code></td><td>none</td></tr>
+          <tr><td>MCP server (path <code>/mcp</code>)</td><td><code class="host" data-port="9053" data-scheme="http://"></code></td><td><code class="fqdn" data-port="9053" data-scheme="http://"></code></td><td>bearer token if <code>MCP_TOKEN</code> is set</td></tr>
         </tbody>
       </table>
     </div>

@@ -75,7 +75,12 @@ The SQL editor on `:8094` has grown into a feature-store application. An admin:
   are computed by the lookup API from the row and the request's parameters (`?stake=120`);
 - **can log what it served**: with `SERVED_LOG_TOPIC` set, the lookup API sends every answer to
   Kafka; `seed/served_log.json` registers that topic as a source materialized into Fluss and
-  Iceberg: an audit trail of what each model saw.
+  Iceberg: an audit trail of what each model saw;
+- **is a tool for LLM agents**: the **MCP server** on `:9053/mcp` (`mcp_server/`) puts the
+  lookup API and the app behind MCP tools. Agents read features and feature sets exactly as a
+  model is served them (defaults, staleness, `?stake=` expressions); people ask Claude to search
+  the catalog, trace lineage, explain a value, and check health, jobs, alerts and trends. With
+  `MCP_ALLOW_WRITE=1` it can also draft, validate, save and deploy features. See `docs/cdp.md`.
 
 Definitions live in a registry (the `featurelake` database on the PostgreSQL `:5433`); a
 reconciler records each job's state, checkpoints and errors every 10 s. `bin/fl.py` and
@@ -285,6 +290,7 @@ decides which ports you can reach; otherwise use an SSH tunnel.
 | `sql-editor/featurelake/` | the app: registry, SQL generation, deploy engine, discovery, graphs, `/api/fl/` |
 | `sql-editor/static/` | the SQL editor and the app's pages; `diagram.js` is the interactive diagram |
 | `feature_api/` | the lookup API (`:9052`) |
+| `mcp_server/` | the MCP server (`:9053/mcp`): features and operations as tools for LLM agents |
 | `tests/` | `python -m unittest discover -s tests`: SQL generation (golden files), registry, API, lookup API; no cluster needed |
 | `flink_sql/01..08` | the original hand-written pipeline: reference, SQL editor examples, and the scoring jobs |
 | `postgres/` | schema, CDC setup and the alert sink table |

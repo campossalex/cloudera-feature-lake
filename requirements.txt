@@ -16,5 +16,7 @@ onnxruntime
 scikit-learn
 skl2onnx
 numpy
+# The MCP server (mcp_server/): FastMCP over streamable HTTP
+mcp>=1.10,<2
 # Optional Iceberg REST read path (bin/training_set.py)
 pyiceberg[pyarrow]==0.9.*

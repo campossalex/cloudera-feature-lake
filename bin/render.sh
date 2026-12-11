@@ -27,7 +27,7 @@ render() {   # render <src> <dst>
 mkdir -p "$FL_HOME/app" "$FL_HOME/sql"
 
 # Apps: plain copies (rsync --delete keeps reruns clean), then the templated files.
-for d in datagen inference_service sql-editor feature_api homepage grafana; do
+for d in datagen inference_service sql-editor feature_api mcp_server clients homepage grafana; do
   rsync -a --delete --exclude '__pycache__' --exclude 'risk_model.onnx' "$REPO_DIR/$d/" "$FL_HOME/app/$d/"
 done
 # The demo's feature-store definitions, imported through the app by install.sh.

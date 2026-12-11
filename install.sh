@@ -310,6 +310,7 @@ cat <<EOF
   Inference API      http://$H:$INFERENCE_PORT       (curl .../features/BOT_001)
   Cloudera Manager   http://$H:7180     Hue http://$H:8888     SMM http://$H:9991
 
+  MCP server         http://$H:$MCP_PORT/mcp   (tools for LLM agents; $([ -n "${MCP_TOKEN:-}" ] && echo "bearer token MCP_TOKEN" || echo "no token: set MCP_TOKEN in $FL_HOME/feature-lake.env"))
   Lookup API key     $([ -n "${FEATURE_API_KEY:-}" ] && echo "required (X-API-Key, FEATURE_API_KEY)" || echo "none: set FEATURE_API_KEY in $FL_HOME/feature-lake.env to require one")
   Job alerts         http://$H:$EDITOR_PORT/alerts$([ -n "${ALERT_WEBHOOK_URL:-}" ] && echo "   (and the webhook)" || echo "   (set ALERT_WEBHOOK_URL for Slack)")
 

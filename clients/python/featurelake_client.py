@@ -26,13 +26,13 @@ import urllib.parse
 import urllib.request
 
 __all__ = ["Client", "FeatureLakeError"]
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 class FeatureLakeError(Exception):
     def __init__(self, status, message):
         super().__init__(f"{status}: {message}")
-        self.status = status
+        self.status, self.message = status, message
 
 
 class Client:
@@ -42,7 +42,7 @@ class Client:
         self.api_key = api_key if api_key is not None else os.environ.get("FEATURE_API_KEY") or None
         self.timeout = timeout
 
-    def _call(self, method, path, body=None, params=None, ok=(200,), base=None, raw=False):
+    def _call(self, method, path, body=None, params=None, ok=(200,), base=None, raw=False, timeout=None):
         q = {k: v for k, v in (params or {}).items() if v is not None}
         url = (base or self.url) + path + ("?" + urllib.parse.urlencode(q) if q else "")
         headers = {"Content-Type": "application/json"}
@@ -51,7 +51,7 @@ class Client:
         req = urllib.request.Request(url, method=method, headers=headers,
                                      data=json.dumps(body).encode() if body is not None else None)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
                 return r.read().decode() if raw else json.load(r)
         except urllib.error.HTTPError as e:
             try:
@@ -62,7 +62,7 @@ class Client:
                 return data
             raise FeatureLakeError(e.code, data.get("error") or e.reason) from None
         except urllib.error.URLError as e:
-            raise FeatureLakeError(0, f"{self.url} is not answering: {e.reason}") from None
+            raise FeatureLakeError(0, f"{base or self.url} is not answering: {e.reason}") from None
 
     # ── catalog ──
     def stores(self):
@@ -133,13 +133,85 @@ class Client:
             out += self._call("POST", f"/v1/sets/{urllib.parse.quote(name)}/lookup", body)["results"]
         return out
 
-    # ── offline: profiles (the app, from the Iceberg history) ──
+    # ── the app (:8094): catalog, operations, authoring, profiles ──
     def _app(self, method, path, body=None, params=None, raw=False, timeout=None):
-        t, self.timeout = self.timeout, timeout or max(self.timeout, 60)
+        return self._call(method, "/api/fl" + path, body, params, base=self.app_url, raw=raw,
+                          timeout=timeout or max(self.timeout, 60))
+
+    @staticmethod
+    def _q(*parts):
+        return "/".join(urllib.parse.quote(str(p), safe="") for p in parts)
+
+    def catalog(self):
+        """Every store with its features (tags, owner, job state) and history, from the app."""
+        return self._app("GET", "/stores")["stores"]
+
+    def store_detail(self, store):
+        return self._app("GET", f"/stores/{self._q(store)}")
+
+    def feature(self, store, name):
+        """A feature's definition, generated SQL, job state and deployments."""
+        return self._app("GET", f"/stores/{self._q(store, 'features', name)}")
+
+    def sources(self):
+        """Every source, with the features that read it (used_by) and its ingest job."""
+        return self._app("GET", "/sources")["sources"]
+
+    def jobs(self):
+        return self._app("GET", "/jobs")["jobs"]
+
+    def alerts(self, limit=50):
+        return self._app("GET", "/alerts", params={"limit": limit})["alerts"]
+
+    def feature_set(self, name):
+        """A feature set's definition and versions."""
+        return self._app("GET", f"/sets/{self._q(name)}")
+
+    def draft_sql(self, store, definition):
+        """The Flink SQL an unsaved feature definition generates (nothing is saved)."""
+        return self._app("POST", f"/stores/{self._q(store)}/sql", definition)
+
+    def validate(self, store, definition):
+        """Flink's EXPLAIN of an unsaved definition: raises with Flink's error if it does not compile."""
+        return self._app("POST", f"/stores/{self._q(store)}/validate", definition, timeout=300)["plan"]
+
+    def preview(self, store, definition, limit=20, seconds=20):
+        return self._app("POST", f"/stores/{self._q(store)}/preview",
+                         {**definition, "limit": limit, "seconds": seconds}, timeout=seconds + 120)
+
+    def save_feature(self, store, definition):
+        """Create the feature, or update it when it exists. Does not deploy."""
+        name = definition["name"]
         try:
-            return self._call(method, "/api/fl" + path, body, params, base=self.app_url, raw=raw)
-        finally:
-            self.timeout = t
+            self.feature(store, name)
+        except FeatureLakeError as e:
+            if e.status != 404:
+                raise
+            return self._app("POST", f"/stores/{self._q(store)}/features", definition, timeout=120)
+        return self._app("PUT", f"/stores/{self._q(store, 'features', name)}", definition, timeout=120)
+
+    def deploy_feature(self, store, name, restart=False):
+        return self._app("POST", f"/stores/{self._q(store, 'features', name)}/deploy", {"restart": bool(restart)}, timeout=300)
+
+    def stop_feature(self, store, name, savepoint=True):
+        return self._app("POST", f"/stores/{self._q(store, 'features', name)}/stop", {"savepoint": bool(savepoint)}, timeout=300)
+
+    def save_feature_set(self, definition):
+        """Create the feature set, or update it (a new version when its columns or rules change)."""
+        try:
+            self.feature_set(definition["name"])
+        except FeatureLakeError as e:
+            if e.status != 404:
+                raise
+            return self._app("POST", "/sets", definition)
+        return self._app("PUT", f"/sets/{self._q(definition['name'])}", definition)
+
+    def update_store(self, store, **changes):
+        """Change a store's settings (max_staleness, description, owner, ...), keeping the rest."""
+        st = self.store_detail(store)
+        keep = ("name", "database", "key_column", "key_type", "buckets", "tiering", "freshness", "description",
+                "owner", "max_staleness", "history", "profile_days", "expressions")
+        return self._app("PUT", f"/stores/{self._q(store)}", {**{k: st.get(k) for k in keep}, **changes})
 
     def profile(self, store, feature, days=None, refresh=False):
         """The feature's columns per day over the last `days` days (default: the store's)."""

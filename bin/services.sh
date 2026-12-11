@@ -3,6 +3,7 @@
 #
 #   editor     feature-store app + SQL editor (Flask)      :$EDITOR_PORT   (8094)
 #   featureapi feature lookup API (Flask, Fluss lookups)   :$FEATURE_API_PORT (9052)
+#   mcp        MCP server: the two APIs as agent tools     :$MCP_PORT (9053), path /mcp
 #   datagen    baseline event generator → Kafka + Postgres
 #   outliers   outlier generator, fires archetypes (Flask) :$OUTLIERS_PORT (9050)
 #   inference  inference API, Fluss lookups (Flask)        :$INFERENCE_PORT (9051)
@@ -17,7 +18,7 @@
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 
-ALL=(editor featureapi datagen outliers inference grafana homepage)
+ALL=(editor featureapi mcp datagen outliers inference grafana homepage)
 APP=$FL_HOME/app
 VENV=$FL_HOME/venv
 GRAFANA_VERSION=${GRAFANA_VERSION:-11.3.0}
@@ -67,6 +68,12 @@ start_one() {
     featureapi)
       PORT=$FEATURE_API_PORT launch featureapi "$APP/feature_api" "$VENV/bin/python" -u app.py
       wait_url "http://localhost:$FEATURE_API_PORT/health" 30 || warn "feature API not answering: $LOGS/featureapi.log" ;;
+    mcp)
+      # MCP_TOKEN and MCP_ALLOW_WRITE come from feature-lake.env (read-only tools, no token, by default).
+      FEATURELAKE_URL=http://localhost:$FEATURE_API_PORT FEATURELAKE_APP_URL=http://localhost:$EDITOR_PORT \
+      FEATURELAKE_PUBLIC_APP_URL=http://$FQDN:$EDITOR_PORT MCP_PORT=$MCP_PORT \
+        launch mcp "$APP/mcp_server" "$VENV/bin/python" -u server.py
+      wait_url "http://localhost:$MCP_PORT/health" 30 || warn "MCP server not answering: $LOGS/mcp.log" ;;
     datagen)
       launch datagen "$APP/datagen" "$VENV/bin/python" -u baseline_generator.py ;;
     outliers)

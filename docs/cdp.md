@@ -276,6 +276,44 @@ too: the Flink UI's overview shows what is free.
 `bin/fl.py profile <store> <feature> --days N`, `sets` and `set-lookup` do the same from a
 shell.
 
+### The MCP server (agents)
+
+`bin/services.sh` runs `mcp_server/server.py` on `:9053` (path `/mcp`, streamable HTTP;
+`/health` without auth). It calls the lookup API and the app's API, so it serves exactly what
+models are served, and it holds no state. Settings in `/opt/feature-lake/feature-lake.env`
+(then `bin/services.sh restart mcp`):
+
+| Variable | Effect |
+|---|---|
+| `MCP_TOKEN` | Clients must send `Authorization: Bearer <token>`. Unset: anyone who reaches the port can call the tools (the server logs a warning). |
+| `MCP_ALLOW_WRITE=1` | Also registers the authoring tools (draft, validate, preview, save, deploy and stop features, save feature sets, serving rules). Off: they are not even listed. Nothing deletes, imports or runs arbitrary SQL. |
+
+Tools, all read-only unless noted:
+
+| Group | Tools |
+|---|---|
+| Serving | `get_features`, `get_features_batch` (≤ 100 keys), `get_feature_set`, `explain_value` (value, default?, stale?, age, the feature and job that write it, its checks) |
+| Catalog | `list_stores`, `describe_store`, `search_features` (words or `#tag`), `describe_feature` (definition and SQL), `list_feature_sets`, `describe_feature_set`, `list_sources`, `lineage` (source, store or feature) |
+| Health | `store_health`, `job_status`, `recent_alerts`, `feature_trend` (from the Iceberg history: a batch job) |
+| Authoring (write) | `draft_feature`, `validate_feature`, `preview_feature`, `save_feature`, `deploy_feature`, `stop_feature`, `save_feature_set`, `set_serving_rules` |
+
+Resources `featurelake://stores/{store}`, `featurelake://sets/{name}`,
+`featurelake://features/{store}/{feature}`; prompts `investigate_stale_feature` and
+`explain_entity`. Lookups through it carry `client=mcp` as a request parameter, so with
+`SERVED_LOG_TOPIC` set, what an agent was served is kept like any model's.
+
+Connect Claude Code (the port must be open to you in the security group):
+
+```bash
+claude mcp add --transport http featurelake http://<node>:9053/mcp --header "Authorization: Bearer <MCP_TOKEN>"
+```
+
+or run it locally over stdio against the node's two APIs:
+
+```bash
+claude mcp add featurelake -e FEATURELAKE_URL=http://<node>:9052 -e FEATURELAKE_APP_URL=http://<node>:8094 -- python mcp_server/server.py --stdio
+```
+
 ### A job failed
 
 The Flink UI on `:18081` shows the exception. Jobs restart with exponential backoff (10 s to
