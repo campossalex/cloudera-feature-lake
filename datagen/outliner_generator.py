@@ -122,7 +122,7 @@ def send_login(player_id, country):
 # ── PostgreSQL seeding ─────────────────────────────────────────────────────────
 OUTLINER_PLAYERS = [
     {"player_id": "BOT_001",    "username": "bot_bettor_001",    "kyc_tier": "BASIC",    "country": "GB"},
-    {"player_id": "GEO_001",    "username": "geo_hopper_001",    "kyc_tier": "STANDARD", "country": "GB"},
+    {"player_id": "GEO_001",    "username": "geo_hopper_001",    "kyc_tier": "STANDARD", "country": "UK"},
     {"player_id": "STREAK_001", "username": "streaky_player_001","kyc_tier": "STANDARD", "country": "DE"},
     {"player_id": "SPIKE_001",  "username": "spiky_staker_001",  "kyc_tier": "STANDARD", "country": "IE"},
 ]
@@ -171,9 +171,9 @@ def run_bot():
 
 
 def run_geo():
-    """GEO_001: login GB then Brazil within 15-min window → GEO_MISMATCH."""
+    """GEO_001: login UK then Brazil within 15-min window → GEO_MISMATCH."""
     log("=== GEO_001 — UK then Brazil logins ===")
-    send_login("GEO_001", "GB")
+    send_login("GEO_001", "UK")
     bid = send_bet("GEO_001", amount=75.00, bet_type="single", sport="tennis", odds=2.10)
     time.sleep(5)
     send_settlement("GEO_001", bid, 75.00, "loss")
@@ -242,7 +242,7 @@ ARCHETYPES = {
 
 ARCHETYPE_META = {
     "BOT":    {"label": "Bot / Velocity",      "player": "BOT_001",    "rule": "BOT_VELOCITY",      "desc": "25 bets in ~2 min at identical odds — triggers FRAUD_HIGH from the 9th bet"},
-    "GEO":    {"label": "Geo Mismatch",         "player": "GEO_001",    "rule": "GEO_MISMATCH",      "desc": "Login from GB then Brazil in the same 15-min window"},
+    "GEO":    {"label": "Geo Mismatch",         "player": "GEO_001",    "rule": "GEO_MISMATCH",      "desc": "Login from UK then Brazil in the same 15-min window"},
     "STREAK": {"label": "Loss Streak",          "player": "STREAK_001", "rule": "LOSS_STREAK",       "desc": "6 consecutive losses, a win, then a bet — MATCH_RECOGNIZE emits the streak → RG_ALERT"},
     "SPIKE":  {"label": "Stake Spike",          "player": "SPIKE_001",  "rule": "STAKE_SPIKE",       "desc": "3 bets of ~£10, then one of £400 — STAKE_SPIKE, once avg_stake_7d (08_) is deployed"},
 }
