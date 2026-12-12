@@ -1,5 +1,5 @@
 {
-  "description": "The sports-betting demo: 3 Kafka event sources materialized into Fluss (tiered to Iceberg), 2 PostgreSQL CDC sources, one store keyed by player_id, and 5 features: CDC dimensions, two windowed aggregates, a loss streak in pure SQL, and a 7-day average bootstrapped from the lake. ${PG_HOST} and ${PG_PORT} are filled in by bin/render.sh.",
+  "description": "The sports-betting demo: 3 Kafka event sources materialized into Fluss (tiered to Iceberg), 2 PostgreSQL CDC sources, a CRM synced from its HTTP API, one store keyed by player_id, and 7 features: CDC dimensions, the CRM profile, three windowed aggregates (two of them sharing one job), a loss streak in pure SQL, and a 7-day average bootstrapped from the lake. ${PG_HOST}, ${PG_PORT}, ${FQDN} and ${OUTLIERS_PORT} are filled in by bin/render.sh.",
   "sources": [
     {
       "name": "bets", "kind": "kafka", "format": "json",
@@ -53,6 +53,32 @@
       ],
       "watermark": {"column": "event_ts", "delay_seconds": 2},
       "materialize": {"database": "betting", "table": "login_events", "tiering": true, "freshness": "30s", "buckets": 4, "bucket_key": "player_id"}
+    },
+    {
+      "name": "crm_contacts", "kind": "http",
+      "tags": ["crm", "rg"], "owner": "data-platform",
+      "description": "Player contacts in the CRM, synced every minute from its API into Fluss: VIP tier, lifecycle stage, self-exclusion requests. The demo reads a mock HubSpot on the outlier generator; point the url and auth at a real HubSpot account to sync real contacts.",
+      "connection": {
+        "preset": "hubspot",
+        "url": "http://${FQDN}:${OUTLIERS_PORT}/crm/v3/objects/contacts/search", "method": "POST",
+        "body": {"filterGroups": [{"filters": [{"propertyName": "lastmodifieddate", "operator": "GT", "value": "{since_ms}"}]}],
+                 "sorts": [{"propertyName": "lastmodifieddate", "direction": "ASCENDING"}],
+                 "properties": ["player_id", "vip_tier", "lifecyclestage", "self_exclusion_requested"], "limit": 100},
+        "records_path": "results",
+        "pagination": {"type": "cursor", "cursor_path": "paging.next.after", "cursor_param": "body:after"},
+        "incremental": {"field": "updatedAt", "type": "timestamp", "initial": "2020-01-01T00:00:00Z", "overlap_s": 60, "restart_after_records": 10000},
+        "interval_s": 60, "max_rps": 10,
+        "auth": {"type": "none"}
+      },
+      "columns": [
+        {"name": "player_id", "type": "STRING", "path": "properties.player_id"},
+        {"name": "vip_tier", "type": "STRING", "path": "properties.vip_tier"},
+        {"name": "lifecycle_stage", "type": "STRING", "path": "properties.lifecyclestage"},
+        {"name": "self_exclusion_requested", "type": "BOOLEAN", "path": "properties.self_exclusion_requested"},
+        {"name": "updated_at", "type": "TIMESTAMP(3)", "path": "updatedAt"}
+      ],
+      "primary_key": ["player_id"],
+      "materialize": {"database": "betting", "table": "crm_contacts", "buckets": 4}
     },
     {
       "name": "players", "kind": "cdc_postgres",
@@ -123,14 +149,40 @@
       "last_updated": "processing"
     },
     {
+      "store": "player_feature_store", "name": "crm_profile", "tags": ["crm", "rg"], "owner": "risk-team", "mode": "wizard",
+      "description": "The player's CRM record, synced from the CRM's API: VIP tier, lifecycle stage, and whether they asked for self-exclusion.",
+      "spec": {
+        "template": "latest", "source": "crm_contacts", "alias": "c",
+        "key": "c.player_id",
+        "columns": {"vip_tier": "c.vip_tier", "lifecycle_stage": "c.lifecycle_stage", "self_exclusion_requested": "c.self_exclusion_requested"}
+      },
+      "outputs": [
+        {"name": "vip_tier", "type": "STRING", "role": "dimension"},
+        {"name": "lifecycle_stage", "type": "STRING", "role": "dimension"},
+        {"name": "self_exclusion_requested", "type": "BOOLEAN", "role": "dimension", "default": false}
+      ],
+      "last_updated": "processing"
+    },
+    {
       "store": "player_feature_store", "name": "bets_last_10min", "tags": ["fraud", "velocity"], "owner": "risk-team", "mode": "wizard",
       "description": "Bets in the last 10 minutes. More than 8 = likely bot (FRAUD_HIGH / BOT_VELOCITY).",
       "spec": {
         "template": "window_agg", "source": "bets", "function": "COUNT", "argument": "*",
-        "window": {"size": 10, "unit": "MINUTE"}, "time": "processing",
+        "window": {"size": 10, "unit": "MINUTE"}, "time": "processing", "job_group": "bets_10min",
         "reset": {"enabled": true, "value": "0", "slide": {"size": 10, "unit": "SECOND"}, "size": {"size": 20, "unit": "MINUTE"}}
       },
       "outputs": [{"name": "bets_last_10min", "type": "BIGINT", "role": "feature", "default": 0, "expect": {"not_null": true, "min": 0, "max": 500}}],
+      "last_updated": "event"
+    },
+    {
+      "store": "player_feature_store", "name": "stake_sum_10min", "tags": ["fraud", "stake"], "owner": "risk-team", "mode": "wizard",
+      "description": "Total amount staked in the last 10 minutes. Computed in the same job as bets_last_10min (job group bets_10min).",
+      "spec": {
+        "template": "window_agg", "source": "bets", "function": "SUM", "argument": "amount",
+        "window": {"size": 10, "unit": "MINUTE"}, "time": "processing", "job_group": "bets_10min",
+        "reset": {"enabled": true, "value": "0", "slide": {"size": 10, "unit": "SECOND"}, "size": {"size": 20, "unit": "MINUTE"}}
+      },
+      "outputs": [{"name": "stake_sum_10min", "type": "DECIMAL(14,2)", "role": "feature", "default": 0, "expect": {"min": 0}}],
       "last_updated": "event"
     },
     {

@@ -84,7 +84,10 @@ def history_script(store, columns, env, start_ms=None):
         f"-- History of {store_table(store)}: every change, appended to {history_table(store)}\n",
         session_prelude(env),
         f"SET 'pipeline.name' = {lit(history_job_name(store))};\n",
-        f"INSERT INTO {history_table(store)}\nSELECT\n  " + ",\n  ".join(cols)
+        # Named target columns: ALTER TABLE ... ADD appends a new column after logged_at,
+        # so the table's order is not the query's.
+        f"INSERT INTO {history_table(store)} ({', '.join(cols + ['change_type', 'log_offset', 'logged_at'])})\n"
+        "SELECT\n  " + ",\n  ".join(cols)
         + ",\n  _change_type,\n  _log_offset,\n  CAST(_commit_timestamp AS TIMESTAMP(3))\n"
         f"FROM {src}{hint}\nWHERE _change_type <> 'update_before';\n",
     ])

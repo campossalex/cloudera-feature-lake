@@ -72,6 +72,9 @@ class OfflineSqlTest(unittest.TestCase):
         self.assertIn("'table.datalake.enabled' = 'true'", ddl)             # the lake, whether or not the store tiers
         self.assertNotIn("datalake", offline.history_ddl(self.st, self.st["columns"], lake=False))
         job = flat(offline.history_script(self.st, self.st["columns"], ENV))
+        # Target columns by name: a column added later sits after logged_at in the table.
+        self.assertIn("INSERT INTO fluss.betting.player_feature_store__history (player_id, kyc_tier,", job)
+        self.assertIn("last_updated_at, change_type, log_offset, logged_at) SELECT", job)
         self.assertIn("SET 'pipeline.name' = 'fl-history-player_feature_store';", job)
         self.assertIn("FROM fluss.betting.`player_feature_store$changelog` /*+ OPTIONS('scan.startup.mode' = 'earliest') */ "
                       "WHERE _change_type <> 'update_before';", job)

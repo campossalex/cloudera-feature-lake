@@ -27,6 +27,7 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 APP = os.environ.get("APP_URL", f"http://localhost:{os.environ.get('EDITOR_PORT', '8094')}").rstrip("/")
@@ -107,7 +108,6 @@ def main(argv):
     if cmd == "lookup":
         if len(args) < 2:
             sys.exit("usage: fl.py lookup <store> <key> [--max-staleness 30s] [--strict]")
-        import urllib.parse
         q = {}
         if "--max-staleness" in args:
             q["max_staleness"] = args[args.index("--max-staleness") + 1]
@@ -153,7 +153,6 @@ def main(argv):
     if cmd == "set-lookup":
         if len(args) < 2:
             sys.exit("usage: fl.py set-lookup <set> <key> [name=value ...]")
-        import urllib.parse
         q = dict(a.split("=", 1) for a in args[2:] if "=" in a)
         path = f"set-lookup/{urllib.parse.quote(args[0])}/{urllib.parse.quote(args[1], safe='')}"
         req = urllib.request.Request(APP + "/api/fl/" + path + ("?" + urllib.parse.urlencode(q) if q else ""))

@@ -1,0 +1,279 @@
+diff --git a/fluss-rust/bindings/python/fluss/__init__.pyi b/fluss-rust/bindings/python/fluss/__init__.pyi
+index 8d33a5f..5e0cb1b 100644
+--- a/fluss-rust/bindings/python/fluss/__init__.pyi
++++ b/fluss-rust/bindings/python/fluss/__init__.pyi
+@@ -218,6 +218,14 @@ class Config:
+     @writer_batch_timeout_ms.setter
+     def writer_batch_timeout_ms(self, timeout: int) -> None: ...
+     @property
++    def lookup_batch_timeout_ms(self) -> int: ...
++    @lookup_batch_timeout_ms.setter
++    def lookup_batch_timeout_ms(self, timeout: int) -> None: ...
++    @property
++    def lookup_max_batch_size(self) -> int: ...
++    @lookup_max_batch_size.setter
++    def lookup_max_batch_size(self, size: int) -> None: ...
++    @property
+     def writer_enable_idempotence(self) -> bool: ...
+     @writer_enable_idempotence.setter
+     def writer_enable_idempotence(self, enabled: bool) -> None: ...
+diff --git a/fluss-rust/bindings/python/src/config.rs b/fluss-rust/bindings/python/src/config.rs
+index 5fe40aa..909cefe 100644
+--- a/fluss-rust/bindings/python/src/config.rs
++++ b/fluss-rust/bindings/python/src/config.rs
+@@ -84,6 +84,16 @@ impl Config {
+                             FlussError::new_err(format!("Invalid value '{value}' for '{key}': {e}"))
+                         })?;
+                     }
++                    "lookup.batch-timeout-ms" => {
++                        config.lookup_batch_timeout_ms = value.parse::<u64>().map_err(|e| {
++                            FlussError::new_err(format!("Invalid value '{value}' for '{key}': {e}"))
++                        })?;
++                    }
++                    "lookup.max-batch-size" => {
++                        config.lookup_max_batch_size = value.parse::<usize>().map_err(|e| {
++                            FlussError::new_err(format!("Invalid value '{value}' for '{key}': {e}"))
++                        })?;
++                    }
+                     "scanner.remote-log.prefetch-num" => {
+                         config.scanner_remote_log_prefetch_num =
+                             value.parse::<usize>().map_err(|e| {
+@@ -361,6 +371,31 @@ impl Config {
+         self.inner.writer_batch_timeout_ms = timeout;
+     }
+ 
++    /// Get the lookup batch timeout in milliseconds: how long a lookup waits for others
++    /// to share its request
++    #[getter]
++    fn lookup_batch_timeout_ms(&self) -> u64 {
++        self.inner.lookup_batch_timeout_ms
++    }
++
++    /// Set the lookup batch timeout in milliseconds
++    #[setter]
++    fn set_lookup_batch_timeout_ms(&mut self, timeout: u64) {
++        self.inner.lookup_batch_timeout_ms = timeout;
++    }
++
++    /// Get the maximum number of lookups merged into one request
++    #[getter]
++    fn lookup_max_batch_size(&self) -> usize {
++        self.inner.lookup_max_batch_size
++    }
++
++    /// Set the maximum number of lookups merged into one request
++    #[setter]
++    fn set_lookup_max_batch_size(&mut self, size: usize) {
++        self.inner.lookup_max_batch_size = size;
++    }
++
+     /// Get the bucket assignment strategy for tables without bucket keys
+     #[getter]
+     fn writer_bucket_no_key_assigner(&self) -> String {
+diff --git a/fluss-rust/crates/fluss/src/client/lookup/lookup_queue.rs b/fluss-rust/crates/fluss/src/client/lookup/lookup_queue.rs
+index 295ec93..1358f10 100644
+--- a/fluss-rust/crates/fluss/src/client/lookup/lookup_queue.rs
++++ b/fluss-rust/crates/fluss/src/client/lookup/lookup_queue.rs
+@@ -69,56 +69,68 @@ impl LookupQueue {
+         (queue, lookup_tx, re_enqueue_tx)
+     }
+ 
++    /// Takes what is queued now (re-enqueued lookups first), up to the batch size.
++    fn take_queued(&mut self, lookups: &mut Vec<QueuedLookup>) {
++        while lookups.len() < self.max_batch_size {
++            match self.re_enqueue_rx.try_recv() {
++                Ok(lookup) => lookups.push(lookup),
++                Err(_) => break,
++            }
++        }
++        while lookups.len() < self.max_batch_size {
++            match self.lookup_rx.try_recv() {
++                Ok(lookup) => lookups.push(lookup),
++                Err(_) => break,
++            }
++        }
++    }
++
+     /// Drains a batch of lookup queries from the queue.
++    ///
++    /// Waits, without waking up, for the first lookup; then takes whatever else is already
++    /// queued, and waits up to the batch timeout from that first lookup for the batch to
++    /// fill. With a zero timeout a lookup is sent as soon as it arrives, together with any
++    /// that arrived with it.
+     pub async fn drain(&mut self) -> Vec<QueuedLookup> {
+         let mut lookups = Vec::with_capacity(self.max_batch_size);
+-        let deadline = tokio::time::Instant::now() + self.batch_timeout;
+ 
+-        loop {
+-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+-            if remaining.is_zero() {
+-                break;
++        self.take_queued(&mut lookups);
++        if lookups.is_empty() {
++            tokio::select! {
++                biased;
++                maybe = self.re_enqueue_rx.recv() => match maybe {
++                    Some(lookup) => lookups.push(lookup),
++                    None => return lookups,
++                },
++                maybe = self.lookup_rx.recv() => match maybe {
++                    Some(lookup) => lookups.push(lookup),
++                    None => return lookups,
++                },
+             }
++            self.take_queued(&mut lookups);
++        }
+ 
+-            // Prioritize re-enqueued lookups.
+-            while lookups.len() < self.max_batch_size {
+-                match self.re_enqueue_rx.try_recv() {
+-                    Ok(lookup) => lookups.push(lookup),
+-                    Err(_) => break,
+-                }
+-            }
+-            if lookups.len() >= self.max_batch_size {
++        let deadline = tokio::time::Instant::now() + self.batch_timeout;
++        while lookups.len() < self.max_batch_size {
++            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
++            if remaining.is_zero() {
+                 break;
+             }
+-
+             let sleep = tokio::time::sleep(remaining);
+             tokio::select! {
+                 biased;
+-                maybe = self.lookup_rx.recv() => {
+-                    match maybe {
+-                        Some(lookup) => {
+-                            lookups.push(lookup);
+-                            while lookups.len() < self.max_batch_size {
+-                                match self.lookup_rx.try_recv() {
+-                                    Ok(lookup) => lookups.push(lookup),
+-                                    Err(_) => break,
+-                                }
+-                            }
+-                        }
+-                        None => break,
+-                    }
+-                }
+-                _ = self.cluster_rx.changed() => {
+-                    if !lookups.is_empty() {
+-                        break;
+-                    }
+-                }
++                maybe = self.re_enqueue_rx.recv() => match maybe {
++                    Some(lookup) => lookups.push(lookup),
++                    None => break,
++                },
++                maybe = self.lookup_rx.recv() => match maybe {
++                    Some(lookup) => lookups.push(lookup),
++                    None => break,
++                },
++                _ = self.cluster_rx.changed() => break,
+                 _ = sleep => break,
+             }
+-
+-            if lookups.len() >= self.max_batch_size {
+-                break;
+-            }
++            self.take_queued(&mut lookups);
+         }
+ 
+         lookups
+@@ -146,3 +158,96 @@ impl LookupQueue {
+         !self.lookup_rx.is_empty() || !self.re_enqueue_rx.is_empty()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::client::lookup::lookup_query::PrimaryLookupQuery;
++    use crate::metadata::{TableBucket, TablePath};
++    use bytes::Bytes;
++    use tokio::sync::oneshot;
++    use tokio::time::Instant;
++
++    fn lookup() -> QueuedLookup {
++        let (tx, _rx) = oneshot::channel();
++        PrimaryLookupQuery::new(
++            TablePath::new("db".to_string(), "t".to_string()),
++            TableBucket::new(1, 0),
++            Bytes::from_static(b"k"),
++            tx,
++        )
++        .into()
++    }
++
++    fn queue(timeout_ms: u64) -> (LookupQueue, mpsc::Sender<QueuedLookup>, mpsc::UnboundedSender<QueuedLookup>, watch::Sender<u64>) {
++        let (cluster_tx, cluster_rx) = watch::channel(0);
++        let (q, tx, re) = LookupQueue::new(1024, 128, timeout_ms, cluster_rx);
++        (q, tx, re, cluster_tx)
++    }
++
++    #[tokio::test]
++    async fn zero_timeout_sends_at_once_with_what_is_queued() {
++        let (mut q, tx, _re, _c) = queue(0);
++        for _ in 0..3 {
++            tx.send(lookup()).await.unwrap();
++        }
++        let t = Instant::now();
++        assert_eq!(q.drain().await.len(), 3);
++        assert!(t.elapsed() < Duration::from_millis(5));
++    }
++
++    #[tokio::test]
++    async fn an_idle_queue_waits_for_the_first_lookup() {
++        let (mut q, tx, _re, _c) = queue(0);
++        let sender = tokio::spawn(async move {
++            tokio::time::sleep(Duration::from_millis(50)).await;
++            tx.send(lookup()).await.unwrap();
++            tx
++        });
++        let t = Instant::now();
++        assert_eq!(q.drain().await.len(), 1);          // no empty batches while idle
++        assert!(t.elapsed() >= Duration::from_millis(45));
++        drop(sender.await.unwrap());
++    }
++
++    #[tokio::test]
++    async fn the_timeout_runs_from_the_first_lookup() {
++        let (mut q, tx, _re, _c) = queue(30);
++        tx.send(lookup()).await.unwrap();
++        let tx2 = tx.clone();
++        tokio::spawn(async move {
++            tokio::time::sleep(Duration::from_millis(10)).await;
++            tx2.send(lookup()).await.unwrap();
++        });
++        let t = Instant::now();
++        assert_eq!(q.drain().await.len(), 2);          // the second joined within the window
++        let e = t.elapsed();
++        assert!(e >= Duration::from_millis(25) && e < Duration::from_millis(200), "{e:?}");
++    }
++
++    #[tokio::test]
++    async fn a_full_batch_goes_without_waiting() {
++        let (mut q, tx, _re, _c) = queue(10_000);
++        for _ in 0..128 {
++            tx.send(lookup()).await.unwrap();
++        }
++        let t = Instant::now();
++        assert_eq!(q.drain().await.len(), 128);
++        assert!(t.elapsed() < Duration::from_millis(5));
++    }
++
++    #[tokio::test]
++    async fn re_enqueued_lookups_wake_the_queue() {
++        let (mut q, _tx, re, _c) = queue(0);
++        re.send(lookup()).unwrap();
++        assert_eq!(q.drain().await.len(), 1);
++    }
++
++    #[tokio::test]
++    async fn a_closed_queue_returns_empty() {
++        let (mut q, tx, re, _c) = queue(0);
++        drop(tx);
++        drop(re);
++        assert!(q.drain().await.is_empty());
++    }
++}

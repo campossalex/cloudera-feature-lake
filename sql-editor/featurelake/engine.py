@@ -68,6 +68,7 @@ class Engine:
         self.reg = registry
         self.env = env or env_config()
         self.lock = threading.RLock()       # one deploy/stop at a time
+        self.history_columns, self.history_missing = {}, {}   # per store, from ensure_store
         self.jobs_cache = {"at": 0.0, "jobs": []}
         self.acl_done = set()
         self.last_error = None
@@ -109,11 +110,17 @@ class Engine:
             return   # Flink unreachable: the submission says so itself
         if total == 0:
             return   # a new YARN session: its TaskManager starts with the first job
+        # On a multi-node cluster YARN starts more TaskManagers as jobs ask for slots, up to
+        # FLINK_MAX_SLOTS (install.sh sets it from the NodeManagers' memory).
+        cap = int(os.environ.get("FLINK_MAX_SLOTS") or 0)
+        grow = ""
+        if cap > total:
+            free, total, grow = free + cap - total, cap, " (counting the TaskManagers YARN can still add)"
         if live:
             free += self.job_slots(live["jid"])
         if need > free:
             raise EngineError(f"{name} needs {need} task slots (parallelism {need}) but the Flink session has "
-                              f"{free} free of {total}: lower its parallelism, or stop another job")
+                              f"{free} free of {total}{grow}: lower its parallelism, or stop another job")
 
     def active_job(self, name):
         live = [j for j in self.flink_jobs(0) if j["name"] == name and j["state"] in ACTIVE]
@@ -131,6 +138,14 @@ class Engine:
                 "deployment": dep and {k: dep[k] for k in ("id", "version", "state", "error", "savepoint", "checkpoint",
                                                            "started_at", "updated_at")}}
 
+    def feature_status(self, f):
+        """A feature's job status. A stopped member of a job group whose job still runs
+        for the other members is STOPPED, not the group job's state."""
+        st = self.job_status(sqlgen.job_name(f))
+        if sqlgen.job_group(f) and f.get("desired_state") != "running" and st["state"] in ACTIVE:
+            st = {**st, "state": "STOPPED", "group_state": st["state"]}
+        return st
+
     # ── DDL ──────────────────────────────────────────────────────────────────
 
     def _session(self, name):
@@ -144,6 +159,11 @@ class Engine:
         """Create the store's Fluss table, then add every registry column it lacks."""
         store = self.reg.store(store_name)
         cols = [c for c in store["columns"]]
+        lake = store.get("tiering") or (store.get("history") and self.env.get("lake"))
+        if lake:
+            # Before the DDL: adding a column makes the Fluss coordinator read the Iceberg
+            # table's metadata, which the tiering service (flink) last wrote.
+            self.ensure_lake_acls(store["database"])
         session = self._session(f"fl-ddl-{store_name}")
         try:
             query_rows(session, f"CREATE DATABASE IF NOT EXISTS fluss.{store['database']}")
@@ -159,14 +179,27 @@ class Engine:
                 query_rows(session, offline.history_ddl(store, cols, self.env.get("lake")).rstrip().rstrip(";"))
                 _, rows = query_rows(session, f"DESCRIBE {offline.history_table(store)}")
                 have = {r[0] for r in rows}
+                missing = []
                 for c in offline.store_columns(store, cols):
                     if c["name"] not in have:
-                        query_rows(session, offline.history_add_column_ddl(store, c).rstrip().rstrip(";"))
+                        try:
+                            query_rows(session, offline.history_add_column_ddl(store, c).rstrip().rstrip(";"))
+                            have.add(c["name"])
+                        except GatewayError as e:
+                            # The history is a copy: a column it can't take (Fluss could not
+                            # alter its lake table) must not stop the feature. It is copied
+                            # without that column, and the reason is reported.
+                            missing.append(c["name"])
+                            self.last_error = (f"{offline.history_table(store)}: could not add column {c['name']} "
+                                               f"(the history is kept without it): {short_error(str(e))}")
+                self.history_columns[store_name] = have
+                self.history_missing[store_name] = missing
         except GatewayError as e:
             raise EngineError(f"could not create or alter {sqlgen.store_table(store)}: {short_error(str(e))}")
         finally:
             close_session(session)
-        if store.get("tiering") or (store.get("history") and self.env.get("lake")):
+        if lake:
+            self.acl_done.discard(store["database"])         # again, for tables just created
             self.ensure_lake_acls(store["database"])
         return added
 
@@ -188,12 +221,14 @@ class Engine:
     def ensure_lake_acls(self, database):
         """The Fluss servers create the Iceberg tables as fluss:hive, mode 660/770; the
         tiering service runs as flink and the Flink session (union reads) as this user. A
-        default ACL on the database directory lets both read every file tiering writes.
-        Best effort: only on the node (hdfs on the PATH, passwordless sudo)."""
+        default ACL on the database directory lets each read every file the others write:
+        the Fluss coordinator too, which reads the table's metadata (written by flink) to
+        add a column. Best effort: only on the node (hdfs on the PATH, passwordless sudo)."""
         if database in self.acl_done or not shutil.which("hdfs"):
             return
         me = getpass.getuser()
-        acl = f"user:flink:rwx,user:{me}:r-x,default:user:flink:rwx,default:user:{me}:r-x"
+        acl = ",".join(f"{d}user:{u}" for d in ("", "default:")
+                       for u in ("flink:rwx", "fluss:rwx", f"{me}:r-x"))
         path = f"{LAKE_PATH}/{database}.db"
         try:
             subprocess.run(["sudo", "-n", "-u", "hdfs", "hdfs", "dfs", "-setfacl", "-R", "-m", acl, path],
@@ -218,6 +253,11 @@ class Engine:
         """Run a job's script in a fresh session. Returns the new job id."""
         session = open_session(name)
         try:
+            # HTTP sources reference their secrets as ${ENV}: filled here only, so the stored
+            # and displayed scripts never hold them.
+            if "'http-scan'" in script:
+                from . import httpsource
+                script = httpsource.resolve(script)
             stmts = split_statements(script)
             query_rows(session, f"SET 'execution.checkpointing.interval' = '{CHECKPOINT_INTERVAL}'")
             if restore:
@@ -241,6 +281,7 @@ class Engine:
         restore: "auto" resumes from the last savepoint or retained checkpoint of the same
         version, None starts fresh, or a path. A running job is left alone unless restart."""
         with self.lock:
+            group = None
             if kind == "feature":
                 store_name, fname = ref.split(".", 1)
                 feature = self.reg.feature(store_name, fname)
@@ -250,7 +291,27 @@ class Engine:
                     if sqlgen.is_materialized(src) and not sqlgen.reads_direct(feature, src):
                         self.ensure_materialized(s)
                 added = self.ensure_store(store_name)
-                script = self.feature_script(store_name, fname, feature)
+                group = sqlgen.job_group(feature)
+                if group:
+                    # A job group: one job for every running member, plus this one. A new or
+                    # removed member changes the query, so the running job is replaced.
+                    members = [m for m in self.reg.group_members(store_name, group)
+                               if m["desired_state"] == "running" or m["name"] == fname]
+                    script = sqlgen.group_script(self.reg.store(store_name), group, members,
+                                                 self.sources_by_name(), self.env)
+                    version = zlib.crc32(sqlgen.without_runtime(script).encode()) & 0x7FFFFFFF
+                    live = self.active_job(name)
+                    last = self.reg.latest_deployment(name)
+                    if live and not (last and last.get("version") == version and last.get("job_id") == live["jid"]):
+                        restart = True
+                    # The members' solo jobs, when they ran alone before joining the group:
+                    # otherwise two jobs would write the same column.
+                    for m in members:
+                        solo = f"fl-{store_name}-{m['name']}"
+                        if self.active_job(solo):
+                            self.stop(solo, savepoint=True)
+                else:
+                    script = self.feature_script(store_name, fname, feature)
                 runtime = sqlgen.feature_runtime(feature)
             elif kind == "ingest":
                 src = self.reg.source(ref)
@@ -270,7 +331,10 @@ class Engine:
                     raise EngineError(f"store {ref} keeps no history: turn it on in its settings")
                 self.ensure_store(ref)
                 store = self.reg.store(ref)
-                script = offline.history_script(store, store["columns"], self.env)
+                # Only the columns its table has (see ensure_store).
+                have = self.history_columns.get(ref)
+                hcols = [c for c in store["columns"] if have is None or c["name"] in have]
+                script = offline.history_script(store, hcols, self.env)
                 runtime = {}
                 name = offline.history_job_name(store)
                 version = zlib.crc32(script.encode()) & 0x7FFFFFFF
@@ -301,9 +365,10 @@ class Engine:
             if kind == "history" and not path and last:
                 # New columns: a new query, so no state to restore. Start from just before
                 # the old copy stopped; the overlap is dropped by (key, log_offset).
-                script = offline.history_script(store, store["columns"], self.env,
+                script = offline.history_script(store, hcols, self.env,
                                                 start_ms=_epoch_ms(last.get("updated_at")) - 60_000)
-            dep = self.reg.add_deployment({"job_name": name, "kind": kind, "ref": ref, "version": version,
+            dep = self.reg.add_deployment({"job_name": name, "kind": "group" if group else kind,
+                                           "ref": f"{store_name}.{group}" if group else ref, "version": version,
                                            "script": script, "state": "SUBMITTING", "savepoint": None})
             try:
                 job_id = self._submit(name, script, path)
@@ -319,8 +384,20 @@ class Engine:
                 self.reg.set_desired(store_name, fname, "running")
             self.jobs_cache["at"] = 0
             out = {"job_name": name, "job_id": job_id, "restored_from": path}
+            if group:
+                out["job_group"] = group
+                out["members"] = [m["name"] for m in members]
+            if kind == "feature":
+                # A feature that left a group still has its column in the old group's job.
+                synced = self.sync_groups(store_name, skip=name)
+                if synced:
+                    out["groups"] = synced
             if kind == "feature" and added:
                 out["history"] = self.refresh_history(store_name)
+                gone = [c for c in self.history_missing.get(store_name) or [] if c in added]
+                if gone:
+                    out["history_warning"] = (f"the history table could not take {', '.join(gone)}: Fluss failed to "
+                                              f"alter its Iceberg table, so the history is kept without it (see Alerts / last error)")
             return out
 
     def refresh_history(self, store_name):
@@ -370,14 +447,58 @@ class Engine:
             return {"job_name": name, "savepoint": location, "was_running": bool(live)}
 
     def stop_feature(self, store, feature, savepoint=True):
-        f = self.reg.feature(store, feature)
-        self.reg.set_desired(store, feature, "stopped")
-        return self.stop(sqlgen.job_name(f), savepoint)
+        """Stop a feature. A member of a job group leaves the group's job: the job is
+        redeployed with the other running members, or stopped when it was the last one."""
+        with self.lock:
+            f = self.reg.feature(store, feature)
+            self.reg.set_desired(store, feature, "stopped")
+            group = sqlgen.job_group(f)
+            if not group:
+                return self.stop(sqlgen.job_name(f), savepoint)
+            out = self._sync_group(store, group, savepoint=savepoint)
+            out["job_group"] = group
+            return out
 
     def delete_feature(self, store, feature):
-        f = self.reg.feature(store, feature)
-        self.stop(sqlgen.job_name(f), savepoint=False)
-        self.reg.delete_feature(store, feature)
+        with self.lock:
+            f = self.reg.feature(store, feature)
+            if sqlgen.job_group(f):
+                self.stop_feature(store, feature, savepoint=True)
+            else:
+                self.stop(sqlgen.job_name(f), savepoint=False)
+            self.reg.delete_feature(store, feature)
+
+    def _sync_group(self, store, group, savepoint=True):
+        """Make a group's job match its running members: redeploy it, or stop it."""
+        name = sqlgen.group_job_name(store, group)
+        running = [m for m in self.reg.group_members(store, group) if m["desired_state"] == "running"]
+        if not running:
+            return self.stop(name, savepoint)
+        out = self.deploy("feature", f"{store}.{running[0]['name']}")
+        return {"job_name": name, "redeployed": out, "members": [m["name"] for m in running]}
+
+    def sync_groups(self, store, skip=None):
+        """Redeploy or stop every running group job of a store whose members changed
+        (a feature left the group or stopped). Returns {job name: what was done}."""
+        prefix = f"fl-{store}-g-"
+        out = {}
+        for j in self.flink_jobs(0):
+            name = j["name"]
+            if j["state"] not in ACTIVE or not name.startswith(prefix) or name == skip or name in out:
+                continue
+            group = name[len(prefix):]
+            running = [m for m in self.reg.group_members(store, group) if m["desired_state"] == "running"]
+            if running:
+                members = sqlgen.group_script(self.reg.store(store), group, running, self.sources_by_name(), self.env)
+                version = zlib.crc32(sqlgen.without_runtime(members).encode()) & 0x7FFFFFFF
+                last = self.reg.latest_deployment(name)
+                if last and last.get("version") == version:
+                    continue
+            try:
+                out[name] = self._sync_group(store, group)
+            except (EngineError, GatewayError, requests.RequestException, sqlgen.DefinitionError) as e:
+                out[name] = {"error": str(e)}
+        return out
 
     # ── everything at once ───────────────────────────────────────────────────
 
@@ -404,13 +525,24 @@ class Engine:
                     report["ingest"][src["name"]] = self.deploy("ingest", src["name"])
                 except (EngineError, GatewayError, requests.RequestException) as e:
                     report["errors"][f"ingest {src['name']}"] = str(e)
+        done = set()
         for f in self.reg.features():
             if features != "all" and f["desired_state"] != "running":
                 continue
             ref = f"{f['store']}.{f['name']}"
+            group = sqlgen.job_group(f)
+            if group:
+                # One deploy per group, with every member that should run.
+                if sqlgen.job_name(f) in done:
+                    report["features"][ref] = {"job_name": sqlgen.job_name(f), "skipped": "deployed with its job group"}
+                    continue
+                done.add(sqlgen.job_name(f))
+                if features == "all":
+                    for m in self.reg.group_members(f["store"], group):
+                        self.reg.set_desired(f["store"], m["name"], "running")
             try:
                 report["features"][ref] = self.deploy("feature", ref)
-            except (EngineError, GatewayError, requests.RequestException) as e:
+            except (EngineError, GatewayError, requests.RequestException, sqlgen.DefinitionError) as e:
                 report["errors"][ref] = str(e)
         return report
 
@@ -420,7 +552,8 @@ class Engine:
             if sqlgen.is_materialized(src):
                 names[sqlgen.ingest_job_name(src)] = ("ingest", src["name"])
         for f in self.reg.features():
-            names[sqlgen.job_name(f)] = ("feature", f"{f['store']}.{f['name']}")
+            group = sqlgen.job_group(f)
+            names[sqlgen.job_name(f)] = ("group", f"{f['store']}.{group}") if group else ("feature", f"{f['store']}.{f['name']}")
         for st in self.reg.stores():
             if st.get("history"):
                 names[offline.history_job_name(st)] = ("history", st["name"])

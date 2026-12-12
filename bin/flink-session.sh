@@ -62,8 +62,10 @@ prepare() {
   sed -i '/^# feature-lake-session/,$d' "$CONF/flink-conf.yaml"
   cat >> "$CONF/flink-conf.yaml" <<EOF
 # feature-lake-session
-jobmanager.memory.process.size: 2g
-taskmanager.memory.process.size: 8g
+jobmanager.memory.process.size: ${FLINK_JM_MEMORY:-2g}
+# One TaskManager of 8 GB on a single node; on a multi-node cluster install.sh sets 4 GB with
+# 10 slots (FLINK_TM_MEMORY, FLINK_TM_SLOTS), and YARN starts as many as the jobs need.
+taskmanager.memory.process.size: ${FLINK_TM_MEMORY:-8g}
 taskmanager.memory.managed.fraction: 0.1
 # Batch queries in the editor (07: lake reads, training sets) need a 64 MB batch-shuffle
 # buffer pool from framework off-heap memory; the default 128 MB is already taken by the
@@ -72,7 +74,8 @@ taskmanager.memory.framework.off-heap.size: 384m
 # One slot per job at parallelism 1: the demo seed runs 11 in complete mode (3 ingest jobs,
 # 5 features, the store's history copy, 2 scoring jobs), plus room for features the admin
 # adds, raised parallelisms, and the batch jobs of trends and editor queries.
-taskmanager.numberOfTaskSlots: 20
+taskmanager.numberOfTaskSlots: ${FLINK_TM_SLOTS:-20}
+${FLINK_MAX_SLOTS:+slotmanager.number-of-slots.max: $FLINK_MAX_SLOTS}
 # YARN gives a container one vcore per slot by default; the node has 8. Streaming jobs at
 # parallelism 1 mostly wait on Kafka and Fluss, so the slots share 2 cores.
 yarn.containers.vcores: 2

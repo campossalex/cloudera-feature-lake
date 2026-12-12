@@ -71,8 +71,8 @@ function fmtTime(t) {
   const d = typeof t === "number" ? new Date(t < 1e12 ? t * 1000 : t) : new Date(String(t).replace(" ", "T") + (/[Z+]/.test(String(t).slice(10)) ? "" : "Z"));
   return isNaN(d) ? String(t) : d.toLocaleString();
 }
-const kindLabel = k => ({ kafka: "Kafka", fluss: "Fluss", cdc_postgres: "PostgreSQL CDC", cdc_mysql: "MySQL CDC" })[k] || k;
-const kindTag = k => h("span.tag." + (k === "kafka" ? "kafka" : k === "fluss" ? "fluss" : "cdc"), kindLabel(k));
+const kindLabel = k => ({ kafka: "Kafka", fluss: "Fluss", cdc_postgres: "PostgreSQL CDC", cdc_mysql: "MySQL CDC", http: "HTTP API" })[k] || k;
+const kindTag = k => h("span.tag." + (k === "kafka" ? "kafka" : k === "fluss" ? "fluss" : k === "http" ? "http" : "cdc"), kindLabel(k));
 
 // SQL, highlighted with CodeMirror's runmode (read only).
 function sqlBlock(text) {
@@ -104,6 +104,49 @@ function toast(msg, kind = "ok") {
   const t = h("div.banner." + kind, { style: { margin: 0, boxShadow: "0 6px 24px rgba(0,0,0,.2)" } }, msg);
   box.append(t);
   setTimeout(() => t.remove(), kind === "err" ? 9000 : 4000);
+}
+
+// Ask before an action that changes something (deploy, redeploy, stop, delete, save).
+// Resolves true only on the confirm button; Esc, the backdrop and Cancel resolve false.
+// body: text or nodes (what will happen). danger: a red confirm button (stop, delete).
+function confirmAction({ title, body, ok = "Confirm", danger = false }) {
+  return new Promise(resolve => {
+    const cancel = h("button", { type: "button", autofocus: true }, "Cancel");
+    const yes = h("button" + (danger ? ".danger" : ".primary"), { type: "button" }, ok);
+    const dlg = h("dialog.confirm", { "aria-labelledby": "confirmTitle" },
+      h("form", { method: "dialog" },
+        h("h2", { id: "confirmTitle" }, title),
+        ...[].concat(body || []).map(b => typeof b === "string" ? h("p", b) : b),
+        h("div.actions", cancel, yes)));
+    let answer = false;
+    cancel.onclick = () => dlg.close();
+    yes.onclick = () => { answer = true; dlg.close(); };
+    dlg.addEventListener("click", e => { if (e.target === dlg) dlg.close(); });     // the backdrop
+    dlg.addEventListener("close", () => { dlg.remove(); resolve(answer); });
+    document.body.append(dlg);
+    dlg.showModal();
+    cancel.focus();
+  });
+}
+
+// The confirmations of a feature's Deploy / Redeploy / Stop (feature page, store page,
+// diagram). f: the feature as the API returns it (job_group, group_members), when known.
+function deployConfirm(name, running, f) {
+  const group = f?.job_group, others = (f?.group_members || []).map(m => m.name || m);
+  const body = group
+    ? [`${name} runs in the job group ${group}${others.length ? ` with ${others.join(", ")}` : ""}.`,
+       running ? "The group's job is stopped with a savepoint and started again."
+               : "The group's job is replaced with every running member plus this one, and starts without window state (it refills within one window)."]
+    : running ? [`The job of ${name} is stopped with a savepoint and started again, from the savepoint when the query is unchanged (otherwise it starts fresh).`]
+              : [`A Flink job starts for ${name} and takes a task slot.`];
+  return { title: `${running ? "Redeploy" : "Deploy"} ${name}?`, body, ok: running ? "Redeploy" : "Deploy" };
+}
+function stopConfirm(name, f) {
+  const group = f?.job_group;
+  return { title: `Stop ${name}?`, ok: "Stop", danger: true,
+           body: [group ? `${name} leaves its job group's job: the job of ${group} is redeployed with the other running members, or stopped if none is left.`
+                        : `The job of ${name} is stopped with a savepoint; deploying it again resumes from there.`,
+                  "Its columns stop being updated: the Lookup API serves their last values until they go stale."] };
 }
 
 // Run an async action from a button: disables it, shows errors as a toast.

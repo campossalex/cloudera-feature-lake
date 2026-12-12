@@ -69,9 +69,11 @@ for g in $(kafka-consumer-groups --bootstrap-server "${KAFKA_BOOTSTRAP:-$FQDN:90
 done
 
 log "Dropping the Iceberg tables (Hive databases ${DATABASES[*]})"
+# An Impala daemon: this node, or a worker on a multi-node cluster.
+IMPALA_HOST=${IMPALA_HOST:-$(detect_hosts 21050 | cut -d, -f1)}; IMPALA_HOST=${IMPALA_HOST:-$FQDN:21050}
 if command -v impala-shell >/dev/null; then
   for db in "${DATABASES[@]}"; do
-    impala-shell -i "$FQDN:21050" --protocol=hs2 -q "DROP DATABASE IF EXISTS $db CASCADE" >/dev/null 2>&1 \
+    impala-shell -i "$IMPALA_HOST" --protocol=hs2 -q "DROP DATABASE IF EXISTS $db CASCADE" >/dev/null 2>&1 \
       && ok "$db dropped (Impala)" || warn "Impala could not drop $db"
   done
 else

@@ -55,8 +55,15 @@ class Golden(unittest.TestCase):
             self.assertEqual(f.read(), text, f"{name} changed: rerun with UPDATE_GOLDEN=1 if intended")
 
     def test_features(self):
+        groups = {}
         for f in self.d["features"]:
+            if sqlgen.job_group(f):
+                groups.setdefault(sqlgen.job_group(f), []).append(f)
+                continue
             self.check(f"feature_{f['name']}.sql", sqlgen.feature_script(self.store, f, self.sources, ENV))
+        self.assertEqual(sorted(groups), ["bets_10min"])
+        for g, members in groups.items():
+            self.check(f"group_{g}.sql", sqlgen.group_script(self.store, g, members, self.sources, ENV))
 
     def test_ingest(self):
         for s in self.d["sources"]:
@@ -108,6 +115,57 @@ class Generation(unittest.TestCase):
         self.sources = {s["name"]: s for s in d["sources"]}
         self.store = d["stores"][0]
         self.features = {f["name"]: f for f in d["features"]}
+        # The single-feature tests use bets_last_10min on its own, out of its job group.
+        self.members = [copy.deepcopy(f) for f in d["features"] if sqlgen.job_group(f) == "bets_10min"]
+        self.features["bets_last_10min"]["spec"].pop("job_group")
+
+    # ── job groups ──
+    def test_group_is_one_job(self):
+        script = sqlgen.group_script(self.store, "bets_10min", self.members, self.sources, ENV)
+        stmts = inserts(script)
+        self.assertEqual(len(stmts), 2)                        # the OVER window + the reset
+        self.assertIn("INSERT INTO fluss.betting.player_feature_store (player_id, bets_last_10min, stake_sum_10min, last_updated_at)", stmts[0])
+        self.assertIn("CAST(COUNT(*) OVER w AS BIGINT)", stmts[0])
+        self.assertIn("CAST(SUM(amount) OVER w AS DECIMAL(14,2))", stmts[0])
+        self.assertEqual(stmts[0].count("WINDOW w AS"), 1)
+        self.assertIn("SELECT player_id, CAST(0 AS BIGINT), CAST(0 AS DECIMAL(14,2)), window_end", stmts[1])
+        self.assertEqual(script.count("CREATE TEMPORARY VIEW bets_live"), 1)
+        self.assertEqual(script.count("'pipeline.name'"), 1)
+        self.assertIn("'pipeline.name' = 'fl-player_feature_store-g-bets_10min'", script)
+        self.assertEqual(sqlgen.job_name(self.members[0]), "fl-player_feature_store-g-bets_10min")
+
+    def test_group_of_one_is_the_feature(self):
+        solo = self.features["bets_last_10min"]
+        one = sqlgen.group_script(self.store, "g", [solo], self.sources, ENV)
+        self.assertEqual(inserts(one), inserts(sqlgen.feature_script(self.store, solo, self.sources, ENV)))
+
+    def test_group_members_must_share_the_window(self):
+        a, b = self.members
+        for change, field in ((lambda f: f["spec"]["window"].update(size=15), "window"),
+                              (lambda f: f["spec"].update(source="login_events"), "source"),
+                              (lambda f: f["spec"].update(filter="amount > 10"), "filter"),
+                              (lambda f: f["spec"].update(time="event"), "time"),
+                              (lambda f: f["spec"].update(runtime={"parallelism": 2}), "runtime"),
+                              (lambda f: f.update(last_updated="processing"), "last_updated")):
+            other = copy.deepcopy(b)
+            change(other)
+            with self.assertRaises(sqlgen.DefinitionError) as e:
+                sqlgen.check_group(other, [a])
+            self.assertIn(field, str(e.exception))
+        # Its own aggregate and reset value are free.
+        other = copy.deepcopy(b)
+        other["spec"].update(function="MAX")
+        other["spec"]["reset"]["value"] = "NULL"
+        sqlgen.check_group(other, [a])
+
+    def test_only_window_features_join_groups(self):
+        for f in (self.features["player_dimensions"], self.features["current_loss_streak"]):
+            f = copy.deepcopy(f)
+            f.setdefault("spec", {})["job_group"] = "bets_10min"
+            with self.assertRaises(sqlgen.DefinitionError):
+                sqlgen.check_group(f, [])
+        self.assertEqual(sqlgen.job_name({**self.features["current_loss_streak"], "spec": {"job_group": "x"}}),
+                         "fl-player_feature_store-current_loss_streak")
 
     def test_direct_kafka_reads_latest_offset(self):
         src = copy.deepcopy(self.sources)

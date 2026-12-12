@@ -30,6 +30,16 @@ mkdir -p "$FL_HOME/app" "$FL_HOME/sql"
 for d in datagen inference_service sql-editor feature_api mcp_server clients homepage grafana; do
   rsync -a --delete --exclude '__pycache__' --exclude 'risk_model.onnx' "$REPO_DIR/$d/" "$FL_HOME/app/$d/"
 done
+# The HTTP API source connector (connectors/flink-http-scan), loaded per job with ADD JAR by
+# the ingest jobs of HTTP sources: not in flink-lib, so no session restart. Built with
+# connectors/flink-http-scan/build.sh; the built jar is kept in the repo's dist/.
+HTTP_JAR="$REPO_DIR/connectors/flink-http-scan/dist/flink-http-scan.jar"
+if [ -f "$HTTP_JAR" ]; then
+  mkdir -p "$FL_HOME/connectors"
+  install -m 0644 "$HTTP_JAR" "$FL_HOME/connectors/flink-http-scan.jar"
+else
+  echo "  note: $HTTP_JAR not built: HTTP API sources cannot sync (connectors/flink-http-scan/build.sh)" >&2
+fi
 # The demo's feature-store definitions, imported through the app by install.sh.
 mkdir -p "$FL_HOME/seed"
 render "$REPO_DIR/seed/betting.json" "$FL_HOME/seed/betting.json"

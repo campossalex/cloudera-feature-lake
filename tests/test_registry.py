@@ -14,10 +14,11 @@ class RegistryTest(unittest.TestCase):
 
     def test_import(self):
         self.assertEqual(sorted(self.report["sources"]),
-                         ["bet_settlements", "bets", "login_events", "player_wallets", "players"])
+                         ["bet_settlements", "bets", "crm_contacts", "login_events", "player_wallets", "players"])
         store = self.reg.store("player_feature_store")
         self.assertEqual([c["name"] for c in store["columns"]],
-                         ["kyc_tier", "balance", "lifetime_deposits", "bets_last_10min",
+                         ["kyc_tier", "balance", "lifetime_deposits", "vip_tier", "lifecycle_stage",
+                          "self_exclusion_requested", "bets_last_10min", "stake_sum_10min",
                           "geo_mismatches_15min", "current_loss_streak", "avg_stake_7d"])
         owners = {c["name"]: c["owner_feature"] for c in store["columns"]}
         self.assertEqual(owners["balance"], "player_dimensions")
@@ -32,11 +33,27 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(report["added_columns"], {})
 
     def test_changed_feature_gets_new_version(self):
-        f = copy.deepcopy(self.reg.feature("player_feature_store", "bets_last_10min"))
+        f = copy.deepcopy(self.reg.feature("player_feature_store", "geo_mismatches_15min"))
         f["spec"]["window"]["size"] = 5
         saved, added = self.reg.save_feature(f)
         self.assertEqual(saved["version"], 2)
         self.assertEqual(added, [])
+
+    def test_job_group(self):
+        self.assertEqual([m["name"] for m in self.reg.group_members("player_feature_store", "bets_10min")],
+                         ["bets_last_10min", "stake_sum_10min"])
+        f = {"store": "player_feature_store", "name": "max_stake_10min", "mode": "wizard",
+             "spec": {"template": "window_agg", "source": "bets", "function": "MAX", "argument": "amount",
+                      "window": {"size": 15, "unit": "MINUTE"}, "time": "processing", "job_group": "bets_10min"},
+             "outputs": [{"name": "max_stake_10min", "type": "DECIMAL(12,2)"}], "last_updated": "event"}
+        from featurelake import sqlgen
+        with self.assertRaises(sqlgen.DefinitionError) as e:
+            self.reg.save_feature(copy.deepcopy(f), create=True)
+        self.assertIn("window", str(e.exception))
+        f["spec"].update(window={"size": 10, "unit": "MINUTE"},
+                         reset={"enabled": True, "value": "NULL", "slide": {"size": 10, "unit": "SECOND"}, "size": {"size": 20, "unit": "MINUTE"}})
+        self.reg.save_feature(f, create=True)
+        self.assertEqual(len(self.reg.group_members("player_feature_store", "bets_10min")), 3)
 
     def test_column_owned_by_another_feature(self):
         f = copy.deepcopy(self.reg.feature("player_feature_store", "bets_last_10min"))
@@ -114,6 +131,7 @@ class RegistryTest(unittest.TestCase):
         versions = self.reg.feature_versions("player_feature_store", "bets_last_10min")
         self.assertEqual([v["version"] for v in versions], [1])
         f = copy.deepcopy(self.reg.feature("player_feature_store", "bets_last_10min"))
+        f["spec"].pop("job_group")                       # leaves its group: may change its window
         f["spec"]["window"]["size"] = 5
         self.reg.save_feature(f)
         f["description"] = "only the description"       # metadata: no new version

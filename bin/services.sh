@@ -31,6 +31,10 @@ setup() {
   [ -x "$VENV/bin/python" ] || "$py" -m venv "$VENV"
   "$VENV/bin/pip" install -q --upgrade pip
   "$VENV/bin/pip" install -q -r "$REPO_DIR/requirements.txt"
+  # pyfluss with a settable lookup batch timeout (bin/pyfluss/build.sh): lookups in a few ms
+  # instead of ~100. Without it the apps run on PyPI's pyfluss and say so in their logs.
+  local whl; whl=$(ls "$REPO_DIR"/bin/pyfluss/dist/pyfluss-*-cp311-*x86_64.whl 2>/dev/null | head -1)
+  if [ -n "$whl" ]; then "$VENV/bin/pip" install -q --force-reinstall --no-deps "$whl"; fi
   ok "Python venv ready: $VENV"
   local model=$FL_HOME/app/inference_service/model/risk_model.onnx
   if [ ! -f "$model" ]; then
@@ -66,7 +70,10 @@ start_one() {
         launch editor "$APP/sql-editor" "$VENV/bin/python" app.py
       wait_url "http://localhost:$EDITOR_PORT/api/fl/overview" 30 || warn "editor not answering: $LOGS/editor.log" ;;
     featureapi)
-      PORT=$FEATURE_API_PORT launch featureapi "$APP/feature_api" "$VENV/bin/python" -u app.py
+      # gunicorn, not Flask's server: a lookup takes ~2.5 ms instead of ~5 (Werkzeug starts a
+      # thread per request). One worker: the lookuper pools and the live stats are in-process.
+      PORT=$FEATURE_API_PORT PYTHONUNBUFFERED=1 launch featureapi "$APP/feature_api" \
+        "$VENV/bin/gunicorn" -w 1 -k gthread --threads 16 -b "0.0.0.0:$FEATURE_API_PORT" app:app
       wait_url "http://localhost:$FEATURE_API_PORT/health" 30 || warn "feature API not answering: $LOGS/featureapi.log" ;;
     mcp)
       # MCP_TOKEN and MCP_ALLOW_WRITE come from feature-lake.env (read-only tools, no token, by default).
@@ -81,7 +88,8 @@ start_one() {
       wait_url "http://localhost:$OUTLIERS_PORT/status" 20 || warn "outliers not answering: $LOGS/outliers.log" ;;
     inference)
       FLUSS_BOOTSTRAP=$FLUSS_BOOTSTRAP KAFKA_BOOTSTRAP=$KAFKA_BOOTSTRAP PORT=$INFERENCE_PORT \
-        launch inference "$APP/inference_service" "$VENV/bin/python" -u app.py
+        PYTHONUNBUFFERED=1 launch inference "$APP/inference_service" \
+        "$VENV/bin/gunicorn" -w 1 -k gthread --threads 16 -b "0.0.0.0:$INFERENCE_PORT" app:app
       wait_url "http://localhost:$INFERENCE_PORT/health" 30 || warn "inference not answering: $LOGS/inference.log" ;;
     grafana)
       mkdir -p "$FL_HOME/grafana-data"

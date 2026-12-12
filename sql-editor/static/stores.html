@@ -164,21 +164,32 @@ $("form").addEventListener("submit", async e => {
   body.max_staleness = body.max_staleness === "" ? null : +body.max_staleness;
   body.dimensions = [...$("dims").tBodies[0].rows].map(r => ({ name: r.cells[0].querySelector("input").value.trim(), type: r.cells[1].querySelector("select").value }))
     .filter(d => d.name);
+  if (!await confirmAction({ title: `Create the store ${body.name}?`, ok: "Create",
+      body: [`Registers ${body.name}, keyed by ${body.key_column}. Its Fluss table is created when its first feature is deployed (or with Deploy all on its page).`] })) return;
   try {
     const s = await POST("/api/fl/stores", body);
     location.href = `/stores/${enc(s.name)}`;
   } catch (err) { $("formErr").textContent = err.message; }
 });
 
-$("deployAll").onclick = e => act(e.target, () => POST("/api/fl/deploy-all", { features: "desired" }), r => {
+$("deployAll").onclick = async e => {
+  if (!await confirmAction({ title: "Redeploy everything?", ok: "Deploy all",
+      body: ["Create every store's and source's Fluss tables, then deploy every ingest job, history job and feature that should run and isn't running.",
+             "Running jobs are left alone. Each new job takes a task slot."] })) return;
+  act(e.target, () => POST("/api/fl/deploy-all", { features: "desired" }), r => {
   const n = Object.keys(r.features || {}).length + Object.keys(r.ingest || {}).length, errs = Object.keys(r.errors || {});
   return errs.length ? `Deployed ${n}; errors: ${errs.join(", ")}` : `Checked every store; ${n} jobs deployed or already running`;
 }).then(load);
+};
 $("importBtn").onclick = () => $("importFile").click();
 $("importFile").onchange = async e => {
   const f = e.target.files[0]; if (!f) return;
   try {
     const data = JSON.parse(await f.text());
+    const count = k => (data[k] || []).length;
+    if (!await confirmAction({ title: `Import ${f.name}?`, ok: "Import",
+        body: [`${count("sources")} sources, ${count("stores")} stores, ${count("features")} features, ${count("feature_sets")} feature sets.`,
+               "Definitions with the same name are replaced (a changed one gets a new version). Nothing is deployed."] })) { e.target.value = ""; return; }
     const r = await POST("/api/fl/import", { data });
     toast(`Imported ${r.sources.length} sources, ${r.stores.length} stores, ${r.features.length} features (not deployed: use Redeploy all or each feature's Deploy)`);
     load();

@@ -278,6 +278,9 @@ class Registry:
         for c in src.get("columns") or []:
             sqlgen.check_ident(c.get("name"), "column name")
             sqlgen.check_type(c.get("type", ""), c.get("name"))
+        if src["kind"] == "http":
+            from . import httpsource
+            httpsource.validate(src)
         old = None
         try:
             old = self.source(src["name"])
@@ -450,6 +453,9 @@ class Registry:
         sources = sqlgen.feature_sources(f)
         for s in sources:
             self.source(s)
+        group = sqlgen.job_group(f)
+        if group:
+            sqlgen.check_group(f, [m for m in self.group_members(store["name"], group) if m["name"] != f["name"]])
         changed = old is None or any(old.get(k) != f.get(k) for k in ("mode", "spec", "sql", "last_updated")) \
             or pipeline_outputs(old.get("outputs")) != pipeline_outputs(outputs) or old.get("sources") != sources
         row = {"store": store["name"], "name": f["name"], "mode": f["mode"], "spec": f.get("spec"),
@@ -492,6 +498,10 @@ class Registry:
                       ["store", "name", "version"])
             return self.feature_versions(store, name)
         return rows
+
+    def group_members(self, store, group):
+        """The features of a store that declare job group `group`, by name."""
+        return sorted((f for f in self.features(store) if sqlgen.job_group(f) == group), key=lambda f: f["name"])
 
     def set_desired(self, store, name, state):
         self.execute("UPDATE features SET desired_state = %s, updated_at = %s WHERE store = %s AND name = %s",

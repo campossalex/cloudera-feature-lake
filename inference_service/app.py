@@ -61,7 +61,14 @@ _fluss_conn = None  # type: fluss.FlussConnection
 
 async def _init_fluss() -> None:
     global _fluss_conn
-    config = fluss.Config({"bootstrap.servers": FLUSS_BOOTSTRAP})
+    # Lookups wait up to lookup.batch-timeout-ms for others to share their request (Fluss's
+    # default: 100 ms). Only a pyfluss built with the setting accepts it (bin/pyfluss/).
+    timeout = os.getenv("FLUSS_LOOKUP_BATCH_TIMEOUT_MS", "0")
+    try:
+        config = fluss.Config({"bootstrap.servers": FLUSS_BOOTSTRAP, "lookup.batch-timeout-ms": timeout})
+    except Exception as e:
+        print(f"[inference] lookup.batch-timeout-ms not supported by this pyfluss ({e}): lookups wait up to 100 ms")
+        config = fluss.Config({"bootstrap.servers": FLUSS_BOOTSTRAP})
     _fluss_conn = await fluss.FlussConnection.create(config)
     print(f"[inference] Fluss connection established → {FLUSS_BOOTSTRAP}")
 
@@ -98,6 +105,31 @@ RISK_LABELS = ["NORMAL", "RG_ALERT", "STAKE_SPIKE", "FRAUD_HIGH"]   # = model/tr
 
 
 # ── Feature lookup ─────────────────────────────────────────────────────────────
+# pyfluss batches lookups (sent when 128 are queued or 100 ms have passed) and locks a
+# Lookuper for each whole lookup, so concurrent requests each take a lookuper from a pool
+# and share one batch. The table and the lookupers are made once, not per request.
+_pool = {"table": None, "free": None, "size": 0}
+POOL_MAX = 128   # = the client's batch size
+
+
+async def _pooled_lookup(key):
+    if _pool["table"] is None:
+        _pool["table"] = await _fluss_conn.get_table(fluss.TablePath("betting", "player_feature_store"))
+        _pool.update(free=asyncio.Queue(), size=0)
+    free = _pool["free"]
+    if not free.empty():
+        lk = free.get_nowait()
+    elif _pool["size"] < POOL_MAX:
+        _pool["size"] += 1
+        lk = _pool["table"].new_lookup().create_lookuper()
+    else:
+        lk = await free.get()
+    try:
+        return await lk.lookup(key)
+    finally:
+        free.put_nowait(lk)
+
+
 def lookup_features(player_id: str) -> dict:
     """
     O(1) PK lookup directly from fluss.betting.player_feature_store.
@@ -108,17 +140,14 @@ def lookup_features(player_id: str) -> dict:
         return {}
 
     async def _lookup():
-        table = await _fluss_conn.get_table(
-            fluss.TablePath("betting", "player_feature_store")
-        )
-        lookuper = table.new_lookup().create_lookuper()
-        return await lookuper.lookup({"player_id": player_id})
+        return await _pooled_lookup({"player_id": player_id})
 
     try:
         result = asyncio.run_coroutine_threadsafe(_lookup(), _loop).result(timeout=5.0)
         features = result or {}
     except Exception as e:
         print(f"[inference] Fluss lookup failed for {player_id}: {e}")
+        _pool["table"] = None   # a dropped/recreated table: fresh lookupers next time
         return {}
 
     # Staleness guard: decay current_loss_streak to 0 if the feature row hasn't

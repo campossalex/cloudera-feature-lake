@@ -73,4 +73,7 @@ def register(mcp, fl):
             out.update(feature=f["name"], feature_description=f.get("description"), owner=f.get("owner"),
                        job=f.get("job_name"), job_state=(f.get("status") or {}).get("state"),
                        checks=outp.get("expect"), feature_last_updated=f.get("last_updated"))
+            if f.get("job_group"):
+                out.update(job_group=f["job_group"],
+                           job_shared_with=[m["name"] for m in f.get("group_members") or []])
         return out

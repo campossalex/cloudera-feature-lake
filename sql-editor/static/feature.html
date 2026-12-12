@@ -149,6 +149,7 @@
               <label class="f"><span>Output column</span><input id="aOut" pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="bets_last_10min"></label>
               <label class="f"><span>Output type</span><select id="aType"></select></label>
             </div>
+            <label class="f" style="margin-top:10px"><span>Job group <span class="muted small">(optional)</span></span><input id="aGroup" class="mono" list="groupList" pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="bets_10min"><datalist id="groupList"></datalist><small id="groupHint">Window features with the same source and window settings can share one Flink job: one read of the source, one window state, one slot. Name a group to join it or start one.</small></label>
             <label class="chk" style="margin-top:12px"><input type="checkbox" id="aHist"> Bootstrap from history (read the source from its start, through the Iceberg tier: union read)</label>
             <div id="histWarn" class="warnline"></div>
             <label class="chk" style="margin-top:10px"><input type="checkbox" id="rOn"> Reset when the key goes quiet</label>
@@ -388,6 +389,7 @@ function readFormCore() {
     if ($("aHist").checked && !$("wDirect").checked) spec.history = true;
     spec.reset = $("rOn").checked ? { enabled: true, value: val($("rVal")) || "0", slide: unitPair("rSlide", "rSlideU"), size: unitPair("rSize", "rSizeU") } : { enabled: false };
     f.outputs = val($("aOut")) ? [{ name: val($("aOut")), type: $("aType").value, role: "feature" }] : [];
+    if (val($("aGroup"))) spec.job_group = val($("aGroup"));
   }
   if ($("wDirect").checked) {
     const d = directable([spec.source, ...(spec.joins || []).map(j => j.source)]);
@@ -511,12 +513,48 @@ function writeForm(f) {
     $("rOn").checked = !!r.enabled; $("rVal").value = r.value ?? "0"; resetVisibility();
     $("rSlide").value = r.slide?.size ?? 10; $("rSlideU").value = r.slide?.unit || "SECOND";
     $("rSize").value = r.size?.size ?? 20; $("rSizeU").value = r.size?.unit || "MINUTE";
+    $("aGroup").value = s.job_group || ""; groupChanged(false);
     const o = (f.outputs || [])[0] || {};
     $("aOut").value = o.name || ""; $("aType").value = o.type || "BIGINT";
     // A saved feature keeps its column name: changing the window must not rename it.
     if (o.name) $("aOut").dataset.touched = "1"; else delete $("aOut").dataset.touched;
   }
   sourceChanged(false);
+}
+
+// ── job groups ──────────────────────────────────────────────────────────
+// The other features of this store in a group, by group name (this feature left out).
+function storeGroups() {
+  const g = {};
+  for (const f of storeDef.features || []) {
+    if (!f.job_group || f.name === NAME) continue;
+    (g[f.job_group] ||= { spec: f.group_spec, members: [], job: f.job_name }).members.push(f.name);
+  }
+  return g;
+}
+const GROUP_LOCKED = ["wSource", "wFilter", "wDirect", "aSize", "aUnit", "aTime", "aHist", "rOn", "rSlide", "rSlideU", "rSize", "rSizeU"];
+// Joining an existing group: take its source and window settings, and lock them.
+function groupChanged(fill = true) {
+  const name = val($("aGroup")), g = storeGroups()[name], sp = g?.spec;
+  GROUP_LOCKED.forEach(id => { $(id).disabled = !!sp; });
+  if (!name) { $("groupHint").textContent = "Window features with the same source and window settings can share one Flink job: one read of the source, one window state, one slot. Name a group to join it or start one."; return; }
+  if (!sp) { $("groupHint").textContent = `New group ${name}: other window features with this source and window can join it later. Its job is fl-${STORE}-g-${name}.`; return; }
+  if (fill) {
+    $("wSource").value = sp.source; sourceChanged(false);
+    $("wFilter").value = sp.filter || "";
+    $("wDirect").checked = !!(sp.direct || []).length;
+    $("aSize").value = sp.window?.size ?? 10; $("aUnit").value = sp.window?.unit || "MINUTE";
+    $("aTime").value = sp.time || "processing";
+    $("aHist").checked = !!sp.history;
+    const r = sp.reset || {};
+    $("rOn").checked = !!r.enabled; resetVisibility();
+    if (r.enabled) { $("rSlide").value = r.slide?.size ?? 10; $("rSlideU").value = r.slide?.unit || "SECOND"; $("rSize").value = r.size?.size ?? 20; $("rSizeU").value = r.size?.unit || "MINUTE"; }
+    writeRuntime(sp.runtime); runtimeSummary();
+    $("fLu").value = sp.last_updated || "event";
+    suggestOutName();
+  }
+  const w = sp.window || {};
+  $("groupHint").textContent = `Shares job ${g.job} with ${g.members.join(", ")}: ${sp.source} over ${w.size} ${w.unit} ${sp.time}. The source and window settings come from the group. Deploying adds this feature to the running job, which then starts without window state (it refills within one window).`;
 }
 
 function resetVisibility() { $("resetBox").style.display = $("rOn").checked ? "" : "none"; }
@@ -648,8 +686,21 @@ async function save(deploy) {
   if (IS_NEW) location.href = `/stores/${enc(STORE)}/features/${enc(r.name)}`;
   else { await loadFeature(); diagram.load(); }
 }
-$("btnSave").onclick = e => act(e.target, () => save(false)).catch(() => {});
-$("btnSaveDeploy").onclick = e => act(e.target, () => save(true)).catch(() => {});
+// What saving (and deploying) does, said before it happens.
+function saveConfirm(deploy) {
+  const running = feat?.status?.state === "RUNNING", group = val($("aGroup")) || null;
+  const body = [IS_NEW ? `Create the feature ${val($("fName")) || "(unnamed)"} in ${STORE}.`
+                       : `Save the definition of ${NAME}. A change to its query makes a new version; description, tags and owner don't.`];
+  if (deploy) body.push(group
+    ? `Then deploy it in the job group ${group}: the group's job is replaced with every running member plus this one, and starts without window state (it refills within one window).`
+    : running ? `Then redeploy ${NAME}: its job is stopped with a savepoint and started again, from the savepoint when the query is unchanged.`
+              : `Then deploy it: a new Flink job starts and takes a task slot.`);
+  else if (!IS_NEW && running) body.push("The running job keeps the old definition until you redeploy it.");
+  return confirmAction({ title: deploy ? (IS_NEW ? "Create and deploy?" : "Save and deploy?") : (IS_NEW ? "Create feature?" : "Save changes?"),
+                         body, ok: deploy ? (IS_NEW ? "Create & deploy" : "Save & deploy") : (IS_NEW ? "Create" : "Save") });
+}
+$("btnSave").onclick = async e => { if (await saveConfirm(false)) act(e.target, () => save(false)).catch(() => {}); };
+$("btnSaveDeploy").onclick = async e => { if (await saveConfirm(true)) act(e.target, () => save(true)).catch(() => {}); };
 $("copySql").onclick = e => copyText(lastScript, e.target);
 $("editorSql").onclick = () => openInEditor(lastScript);
 
@@ -820,8 +871,9 @@ async function loadHistory() {
     diffBox);
   drawDiff();
 }
-function restore(v) {
-  if (dirty && !confirm("Replace the unsaved changes in the form with version " + v.version + "?")) return;
+async function restore(v) {
+  if (dirty && !await confirmAction({ title: `Load version ${v.version}?`, ok: "Replace",
+      body: `Replace the unsaved changes in the form with version ${v.version}. Nothing is saved until you click Save.` })) return;
   writeForm({ ...feat, ...v.definition, name: NAME });
   document.querySelector("#tabs button[data-tab=def]").click();
   changed();
@@ -834,6 +886,7 @@ $("aArg").onchange = () => { suggestType(); suggestOutName(); changed(); };
 $("aOut").addEventListener("input", () => $("aOut").dataset.touched = "1");
 $("aHist").onchange = () => { if ($("aHist").checked) { $("aTime").value = "event"; if ($("rOn").checked) { $("rVal").value = "NULL"; $("rSlide").value = 1; $("rSlideU").value = "HOUR"; } } sourceChanged(); };
 $("rOn").addEventListener("change", resetVisibility);
+$("aGroup").addEventListener("change", () => { groupChanged(true); changed(); });
 $("wDirect").addEventListener("change", () => sourceChanged());
 $("xSources").addEventListener("change", xSourcesChanged);
 $("addOut").onclick = () => { outRow($("outputs").tBodies[0], {}, true); };
@@ -861,13 +914,24 @@ function renderTop() {
   }
   const running = feat.status.state === "RUNNING", url = `${base}/features/${enc(NAME)}`;
   setTitle(feat.name, h("span.tag", feat.mode === "sql" ? "SQL" : "wizard"), feat.description ? infoTip(feat.description) : null);
-  $("statusline").replaceChildren(stateBadge(feat.status.state), h("span.muted.mono", feat.job_name), h("span.muted", `v${feat.version} · ${feat.template_label}`),
+  const grp = feat.job_group ? h("span.tag", { title: `One Flink job computes this group's features: ${[NAME, ...feat.group_members.map(m => m.name)].join(", ")}` },
+    `job group ${feat.job_group}${feat.group_members.length ? " · with " + feat.group_members.map(m => m.name).join(", ") : ""}`) : null;
+  $("statusline").replaceChildren(stateBadge(feat.status.state), h("span.muted.mono", feat.job_name), grp, h("span.muted", `v${feat.version} · ${feat.template_label}`),
     feat.status.deployment?.error ? h("span.error", feat.status.deployment.error.slice(0, 240)) : null);
   $("topActs").replaceChildren(
-    h("button" + (running ? "" : ".primary"), { type: "button", onclick: e => act(e.target, () => POST(url + "/deploy", { restart: running }), running ? "Redeployed (from a savepoint when compatible)" : "Deployed").then(() => { loadFeature(); diagram.refreshStatus(); }) }, running ? "Redeploy" : "Deploy"),
-    running ? h("button.danger", { type: "button", onclick: e => act(e.target, () => POST(url + "/stop", { savepoint: true }), "Stopped with a savepoint").then(() => { loadFeature(); diagram.refreshStatus(); }) }, "Stop") : null,
+    h("button" + (running ? "" : ".primary"), { type: "button", onclick: async e => {
+      if (!await confirmAction(deployConfirm(NAME, running, feat))) return;
+      act(e.target, () => POST(url + "/deploy", { restart: running }), running ? "Redeployed (from a savepoint when compatible)" : "Deployed").then(() => { loadFeature(); diagram.refreshStatus(); });
+    } }, running ? "Redeploy" : "Deploy"),
+    running ? h("button.danger", { type: "button", onclick: async e => {
+      if (!await confirmAction(stopConfirm(NAME, feat))) return;
+      act(e.target, () => POST(url + "/stop", { savepoint: true }), "Stopped with a savepoint").then(() => { loadFeature(); diagram.refreshStatus(); });
+    } }, "Stop") : null,
     h("button.danger", { type: "button", onclick: async e => {
-      if (!confirm(`Delete ${NAME}? Its job is stopped; its columns stay in the table (Fluss cannot drop columns), marked deprecated.`)) return;
+      if (!await confirmAction({ title: `Delete ${NAME}?`, ok: "Delete", danger: true,
+          body: [feat.job_group ? `It leaves the job group ${feat.job_group}: the group's job is redeployed without it (or stopped, if it was the last member).`
+                                : "Its Flink job is cancelled.",
+                 "Its definition and versions are removed from the registry. Its columns stay in the store's table (Fluss cannot drop columns), marked deprecated. This cannot be undone."] })) return;
       await act(e.target, () => DEL(url)); location.href = `/stores/${enc(STORE)}`;
     } }, "Delete"));
   const deps = feat.deployments || [];
@@ -894,6 +958,7 @@ async function loadFeature() {
   fill($("aType"), TYPES, "BIGINT");
   fill($("wSource"), Object.values(sources).map(s => [s.name, `${s.name} (${kindLabel(s.kind)})`]));
   fill($("xSources"), Object.keys(sources));
+  $("groupList").replaceChildren(...Object.entries(storeGroups()).map(([g, v]) => h("option", { value: g }, `${v.spec?.source} · ${v.spec?.window?.size} ${v.spec?.window?.unit} · ${v.members.join(", ")}`)));
   $("tagList").replaceChildren(...[...new Set([...(storeDef.features || []).flatMap(f => f.tags || []), ...Object.values(sources).flatMap(s => s.tags || [])])].sort().map(t => h("option", { value: t })));
   if (!Object.keys(sources).length) $("srcInfo").replaceChildren(h("span.error", "No source registered yet: "), h("a", { href: "/sources" }, "register one first"), ".");
   if (IS_NEW) {

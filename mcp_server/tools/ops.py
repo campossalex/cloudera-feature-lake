@@ -15,11 +15,16 @@ def register(mcp, fl):
 
     @mcp.tool(annotations=READ)
     async def job_status(name: str | None = None, only_problems: bool = False) -> dict:
-        """The Flink jobs the feature store defines (features, ingest, history copies) and the
-        state of each. name: one job, or a substring. only_problems: just those not RUNNING."""
+        """The Flink jobs the feature store defines (features, job groups, ingest, history
+        copies) and the state of each. name: one job, a substring, or a feature's name (a
+        feature in a job group runs in its group's job, kind "group"). only_problems: just
+        those not RUNNING."""
         jobs = await call(fl.jobs)
         if name:
-            jobs = [j for j in jobs if name in j["name"] or name == j.get("ref")]
+            # A feature's name also finds its job group's job.
+            own = {f.get("job_name") for st in await call(fl.catalog) for f in st.get("features") or []
+                   if f["name"] == name and f.get("job_name")}
+            jobs = [j for j in jobs if name in j["name"] or name == j.get("ref") or j["name"] in own]
             if not jobs:
                 raise ToolError(f"no job matches {name}")
         summary = {}

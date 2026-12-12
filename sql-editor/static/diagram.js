@@ -629,8 +629,18 @@ const FLDiagram = (() => {
     ingestButtons(s) {
       const running = stateClass(s.ingest_status?.state) === "running";
       return [
-        h("button.small" + (running ? "" : ".primary"), { type: "button", onclick: ev => act(ev.target, () => POST(`/api/fl/sources/${enc(s.name)}/deploy`, { restart: running }), running ? "Ingest job redeployed" : "Ingest job deployed").then(() => this.after()) }, running ? "Redeploy" : "Deploy"),
-        running ? h("button.small.danger", { type: "button", onclick: ev => act(ev.target, () => POST(`/api/fl/sources/${enc(s.name)}/stop`, { savepoint: true }), "Stopped with a savepoint").then(() => this.after()) }, "Stop") : null,
+        h("button.small" + (running ? "" : ".primary"), { type: "button", onclick: async ev => {
+          if (!await confirmAction({ title: `${running ? "Redeploy" : "Deploy"} the ingest job of ${s.name}?`, ok: running ? "Redeploy" : "Deploy",
+              body: running ? `fl-ingest-${s.name} is stopped with a savepoint and started again; it resumes from its committed Kafka offsets.`
+                              : `fl-ingest-${s.name} starts copying ${s.name} into its Fluss table (one task slot), from its committed Kafka offsets.` })) return;
+          act(ev.target, () => POST(`/api/fl/sources/${enc(s.name)}/deploy`, { restart: running }), running ? "Ingest job redeployed" : "Ingest job deployed").then(() => this.after());
+        } }, running ? "Redeploy" : "Deploy"),
+        running ? h("button.small.danger", { type: "button", onclick: async ev => {
+          if (!await confirmAction({ title: `Stop the ingest job of ${s.name}?`, ok: "Stop", danger: true,
+              body: [`fl-ingest-${s.name} is stopped with a savepoint. Its Fluss table stops receiving events, so every feature reading it stops updating.`,
+                     "Deploying it again resumes from its committed Kafka offsets: nothing is lost while Kafka keeps the events."] })) return;
+          act(ev.target, () => POST(`/api/fl/sources/${enc(s.name)}/stop`, { savepoint: true }), "Stopped with a savepoint").then(() => this.after());
+        } }, "Stop") : null,
       ];
     }
 
@@ -667,8 +677,14 @@ const FLDiagram = (() => {
           f.last_updated !== "none" ? h("span.tag", "last_updated_at") : null),
         h("h3", "Job"), this.liveEl,
         h("div.acts",
-          h("button.small" + (running ? "" : ".primary"), { type: "button", onclick: ev => act(ev.target, () => POST(url + "/deploy", { restart: running }), running ? "Redeployed" : "Deployed").then(() => this.after()) }, running ? "Redeploy" : "Deploy"),
-          running ? h("button.small.danger", { type: "button", onclick: ev => act(ev.target, () => POST(url + "/stop", { savepoint: true }), "Stopped with a savepoint").then(() => this.after()) }, "Stop") : null,
+          h("button.small" + (running ? "" : ".primary"), { type: "button", onclick: async ev => {
+            if (!await confirmAction(deployConfirm(name, running, f))) return;
+            act(ev.target, () => POST(url + "/deploy", { restart: running }), running ? "Redeployed" : "Deployed").then(() => this.after());
+          } }, running ? "Redeploy" : "Deploy"),
+          running ? h("button.small.danger", { type: "button", onclick: async ev => {
+            if (!await confirmAction(stopConfirm(name, f))) return;
+            act(ev.target, () => POST(url + "/stop", { savepoint: true }), "Stopped with a savepoint").then(() => this.after());
+          } }, "Stop") : null,
           location.pathname.endsWith("/features/" + name) ? null : h("a.btn.small", { href: `/stores/${enc(store)}/features/${enc(name)}` }, "Open feature")),
         h("h3", "Generated SQL"),
         f.script ? [sqlBlock(f.script), h("div.acts", h("button.small", { type: "button", onclick: () => openInEditor(f.script) }, "Open in SQL editor"),

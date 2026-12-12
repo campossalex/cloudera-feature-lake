@@ -68,6 +68,32 @@ fluss_leader_check() {
   die "the Fluss coordinator did not become leader: see /var/log/fluss/"
 }
 
+# The cluster's hosts: this node, then YARN's NodeManagers. On a multi-node cluster Kafka,
+# the Fluss tablet servers, Impala and the Flink containers run on the workers.
+cluster_hosts() {
+  { echo "$FQDN"
+    curl -fs -m 10 "http://$FQDN:8088/ws/v1/cluster/nodes" 2>/dev/null | python3 -c '
+import json, sys
+for n in (json.load(sys.stdin).get("nodes") or {}).get("node") or []:
+    print(n["nodeHostName"])' 2>/dev/null
+  } | awk 'NF && !seen[$0]++'
+}
+# The hosts with a port open, comma-separated as host:port ("" if none): detect_hosts 9092
+detect_hosts() {
+  local out="" h
+  for h in $(cluster_hosts); do
+    (timeout 3 bash -c "exec 3<>/dev/tcp/$h/$1") 2>/dev/null && out="$out${out:+,}$h:$1"
+  done
+  echo "$out"
+}
+# YARN's NodeManagers as "<count> <largest memory in MB>" ("0 0" if YARN does not answer).
+yarn_nodes() {
+  curl -fs -m 10 "http://$FQDN:8088/ws/v1/cluster/nodes" 2>/dev/null | python3 -c '
+import json, sys
+ns = [n for n in (json.load(sys.stdin).get("nodes") or {}).get("node") or [] if n.get("state") == "RUNNING"]
+print(len(ns), max([n.get("usedMemoryMB", 0) + n.get("availMemoryMB", 0) for n in ns] or [0]))' 2>/dev/null || echo "0 0"
+}
+
 # Wait until a URL answers (curl -f), up to $2 tries 2 s apart.
 wait_url() {
   local url=$1 tries=${2:-30}

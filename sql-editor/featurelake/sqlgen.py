@@ -13,7 +13,8 @@ Definitions are plain dicts, as the registry (registry.py) stores them:
             outputs: [{name, type, role}], sources: [source names],
             last_updated: event|processing|none}
 
-How a feature becomes a Flink job (one job per feature, named job_name()):
+How a feature becomes a Flink job (one job per feature, named job_name(); window features
+that share a source and window can share one job instead: a job group, see group_script()):
 
   session options + fluss catalog
   for each source it reads:   CREATE TEMPORARY TABLE src_<name>  (Kafka, CDC)
@@ -39,7 +40,7 @@ IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 TYPE = re.compile(r"^[A-Z_]+(\s*\(\s*\d+\s*(,\s*\d+\s*)?\))?(\s+NOT\s+NULL)?$|^(ROW|ARRAY|MAP)<.+>$", re.I)
 UNITS = ("SECOND", "MINUTE", "HOUR", "DAY")
 FUNCTIONS = ("COUNT", "SUM", "AVG", "MIN", "MAX", "COUNT_DISTINCT")
-KINDS = ("kafka", "fluss", "cdc_postgres", "cdc_mysql")
+KINDS = ("kafka", "fluss", "cdc_postgres", "cdc_mysql", "http")
 LAST_UPDATED = "last_updated_at"
 
 
@@ -94,6 +95,10 @@ def store_table(store):
 
 
 def job_name(feature):
+    """The Flink job a feature runs in: its own, or its job group's."""
+    g = ((feature.get("spec") or {}).get("job_group") or "").strip()
+    if g and feature.get("mode") != "sql":
+        return f"fl-{feature['store']}-g-{g}"
     return f"fl-{feature['store']}-{feature['name']}"
 
 
@@ -225,6 +230,9 @@ def source_options(source, consumer, env):
         if c.get("publication"):
             opts["debezium.publication.name"] = c["publication"]
         return opts
+    if kind == "http":
+        from . import httpsource   # http-scan options; secrets stay ${ENV} until submit
+        return httpsource.options(source)
     if kind == "cdc_mysql":
         return {"connector": "mysql-cdc", "hostname": c["host"], "port": str(c.get("port", 3306)),
                 "username": c["username"], "password": c.get("password", ""),
@@ -404,17 +412,27 @@ def _agg_call(spec):
 
 
 def wizard_window_agg(store, feature, sources, views):
-    """Windowed aggregate per key, updated on every event (an OVER window), plus an
-    optional reset that brings the value back to a default once the key goes quiet (an
-    OVER window only fires when the key has a new event). Like jobB1 / jobD, and, with
+    """One window feature: a job group of one (see window_agg_inserts)."""
+    return window_agg_inserts(store, [feature], sources, views)
+
+
+def window_agg_inserts(store, features, sources, views, group=None):
+    """Windowed aggregates per key, updated on every event (an OVER window), plus an
+    optional reset that brings the values back to their defaults once the key goes quiet
+    (an OVER window only fires when the key has a new event). Like jobB1 / jobD, and, with
     history = true, jobE: event time from the start of the (tiered) table, so the feature
     starts with its full window instead of from zero.
 
+    features: one feature, or the members of a job group. They share the source, window,
+    time, filter and reset settings (group_signature), so one OVER window computes every
+    member's aggregate and one INSERT writes all their columns.
+
     views (out): extra CREATE TEMPORARY VIEW statements the job needs (a filter view)."""
+    feature = features[0]
     spec = feature["spec"]
     src = sources[spec["source"]]
     key = store["key_column"]
-    out = _output(feature)
+    outs = [(f, _output(f)) for f in features]
     w = spec.get("window") or {}
     win = interval(w.get("size"), w.get("unit"))
     history = bool(spec.get("history"))
@@ -430,38 +448,42 @@ def wizard_window_agg(store, feature, sources, views):
                               f"read it from Fluss, not straight from Kafka")
     rel = f"{src['name']}_{'history' if history else 'live'}"
     if spec.get("filter"):
-        fv = f"{feature['name']}_events"
+        fv = f"{group or feature['name']}_events"
         views.append(f"CREATE TEMPORARY VIEW {fv} AS\nSELECT * FROM {rel}\nWHERE {spec['filter']};\n")
         rel = fv
-    agg = f"CAST({_agg_call(spec)} OVER w AS {check_type(out['type'])})"
+    aggs = [(f"CAST({_agg_call(f['spec'])} OVER w AS {check_type(o['type'])})", o["name"]) for f, o in outs]
+    outputs = [o for _, o in outs]
     inserts = []
     lu_mode = feature.get("last_updated", "event")
     if history:
-        lines = [(key, None), (agg.replace(" OVER w", f" OVER (\n      PARTITION BY {key} ORDER BY {order}\n"
-                                            f"      RANGE BETWEEN {win} PRECEDING AND CURRENT ROW\n    )"), out["name"])]
-        inner = "  " + _select([(key, None), (ts, None)] + lines[1:]).replace("\n", "\n  ") + f"\n  FROM {rel}"
-        outer_cols = [key, out["name"]]
+        over = (f" OVER (\n      PARTITION BY {key} ORDER BY {order}\n"
+                f"      RANGE BETWEEN {win} PRECEDING AND CURRENT ROW\n    )")
+        lines = [(a.replace(" OVER w", over), n) for a, n in aggs]
+        inner = "  " + _select([(key, None), (ts, None)] + lines).replace("\n", "\n  ") + f"\n  FROM {rel}"
+        outer_cols = [key] + [n for _, n in aggs]
         if lu_mode != "none":
             outer_cols.append(f"{ts}" if lu_mode == "event" else "CAST(CURRENT_TIMESTAMP AS TIMESTAMP(3))")
         sql = (f"SELECT {', '.join(outer_cols)}\nFROM (\n{inner}\n)\n"
                f"WHERE {ts} > CAST(CURRENT_TIMESTAMP AS TIMESTAMP(3)) - {win}")
-        inserts.append(insert_into(store, feature, sql))
+        inserts.append(insert_into(store, feature, sql, outputs))
     else:
-        lines = [(key, None), (agg, out["name"])]
+        lines = [(key, None)] + aggs
         lu = last_updated_expr(feature, src)
         if lu:
             lines.append((lu, LAST_UPDATED))
         sql = (_select(lines) + f"\nFROM {rel}\nWINDOW w AS (\n  PARTITION BY {key} ORDER BY {order}\n"
                f"  RANGE BETWEEN {win} PRECEDING AND CURRENT ROW\n)")
-        inserts.append(insert_into(store, feature, sql))
+        inserts.append(insert_into(store, feature, sql, outputs))
 
     reset = spec.get("reset") or {}
     if reset.get("enabled"):
         if not ts:
             raise DefinitionError(f"a reset needs an event-time (watermark) column on source {src['name']}")
-        default = reset.get("value", "0")
-        value = "NULL" if str(default).upper() == "NULL" else str(default)
-        cast = f"CAST({value} AS {check_type(out['type'])})"
+        casts = []
+        for f, o in outs:
+            default = ((f["spec"].get("reset") or {}).get("value", "0"))
+            value = "NULL" if str(default).upper() == "NULL" else str(default)
+            casts.append(f"CAST({value} AS {check_type(o['type'])})")
         slide = reset.get("slide") or ({"size": 1, "unit": "HOUR"} if history else {"size": 10, "unit": "SECOND"})
         size = reset.get("size") or {"size": int(w["size"]) * 2, "unit": w["unit"]}
         hop = (f"FROM TABLE(HOP(TABLE {rel}, DESCRIPTOR({ts}), {interval(slide['size'], slide['unit'])}, "
@@ -471,14 +493,69 @@ def wizard_window_agg(store, feature, sources, views):
         if history:
             # During the bootstrap the replay would emit resets for past quiet spells, possibly
             # after the live value: keep only windows that end now.
-            sel = [key, cast] + ([lu] if lu else [])
+            sel = [key] + casts + ([lu] if lu else [])
             inner_sel = f"SELECT {key}, window_end\n  " + hop.replace("\n", "\n  ")
             sql = (f"SELECT {', '.join(sel)}\nFROM (\n  {inner_sel}\n)\n"
                    f"WHERE window_end > CAST(CURRENT_TIMESTAMP AS TIMESTAMP(3)) - INTERVAL '2' HOUR")
         else:
-            sql = f"SELECT {', '.join([key, cast] + ([lu] if lu else []))}\n{hop}"
-        inserts.append(insert_into(store, feature, sql))
+            sql = f"SELECT {', '.join([key] + casts + ([lu] if lu else []))}\n{hop}"
+        inserts.append(insert_into(store, feature, sql, outputs))
     return inserts
+
+
+# ── job groups: several window features in one job ───────────────────────────
+
+# What every member of a job group must share: the spec keys of the window, plus the
+# feature's last_updated mode. The aggregate (function, argument) and the reset value are
+# each member's own.
+GROUP_SPEC_KEYS = ("template", "source", "direct", "filter", "window", "time", "history", "runtime")
+
+
+def job_group(feature):
+    g = ((feature.get("spec") or {}).get("job_group") or "").strip()
+    return check_ident(g, "job group") if g else None
+
+
+def group_job_name(store_name, group):
+    return f"fl-{store_name}-g-{group}"
+
+
+def group_signature(feature):
+    """The settings a job group's members must have in common, as a comparable dict."""
+    spec = feature.get("spec") or {}
+    sig = {k: spec.get(k) for k in GROUP_SPEC_KEYS}
+    sig["time"] = spec.get("time", "processing")
+    sig["history"] = bool(spec.get("history"))
+    sig["direct"] = sorted(spec.get("direct") or [])
+    sig["filter"] = (spec.get("filter") or "").strip() or None
+    sig["runtime"] = spec.get("runtime") or {}
+    reset = dict(spec.get("reset") or {})
+    reset.pop("value", None)
+    sig["reset"] = reset if reset.get("enabled") else {}
+    sig["last_updated"] = feature.get("last_updated", "event")
+    return sig
+
+
+def check_group(feature, others):
+    """Raise when feature can't share a job with the group's other members."""
+    g = job_group(feature)
+    if not g:
+        return
+    if feature.get("mode") == "sql" or (feature.get("spec") or {}).get("template") != "window_agg":
+        raise DefinitionError(f"job group {g}: only window-aggregate wizard features can share a job")
+    if len(feature.get("outputs") or []) != 1:
+        raise DefinitionError(f"job group {g}: a window feature writes one column")
+    mine = group_signature(feature)
+    for o in others:
+        theirs = group_signature(o)
+        diff = [k for k in mine if mine[k] != theirs[k]]
+        if diff:
+            def show(sig):
+                w = sig.get("window") or {}
+                return f"{sig.get('source')} over {w.get('size')} {w.get('unit')} {sig.get('time')}"
+            raise DefinitionError(
+                f"job group {g} reads {show(theirs)} (as {o['name']}); this feature differs in "
+                f"{', '.join(diff)}: members must share the source and the window settings")
 
 
 INSERT_RE = re.compile(r"^\s*(INSERT\s+INTO|EXECUTE\s+STATEMENT\s+SET)\b", re.I)
@@ -625,12 +702,50 @@ def feature_script(store, feature, sources, env):
     return "\n".join(parts)
 
 
+def group_script(store, group, members, sources, env):
+    """The script of a job group's job: every member's column from one OVER window."""
+    if not members:
+        raise DefinitionError(f"job group {group} has no member to run")
+    members = sorted(members, key=lambda f: f["name"])
+    for i, f in enumerate(members):
+        check_group(f, members[:i] + members[i + 1:])
+    first = members[0]
+    used = feature_sources(first)
+    missing = [n for n in used if n not in sources]
+    if missing:
+        raise DefinitionError(f"unknown source(s): {', '.join(missing)}")
+    name = group_job_name(store["name"], group)
+    views = []
+    inserts = window_agg_inserts(store, members, sources, views, group=group)
+    parts = [f"-- Job group {group} of {store_table(store)}: {', '.join(f['name'] for f in members)}\n",
+             session_prelude(env)]
+    rt = runtime_sets(feature_runtime(first))
+    if rt:
+        parts.append(rt)
+    for n in used:
+        src = sources[n]
+        how = ", straight from Kafka" if reads_direct(first, src) else ""
+        parts.append(f"-- source {n} ({src['kind']}{', ' + src['format'] if src.get('format') else ''}{how})\n"
+                     + source_setup(first, src, name, env))
+    parts += views
+    parts.append(f"SET 'pipeline.name' = {lit(name)};\n")
+    parts.append(statement_set(inserts))
+    return "\n".join(parts)
+
+
 def ingest_script(source, env):
-    """The job that copies a Kafka or CDC source into its Fluss table, resuming from the
-    committed Kafka offsets so a redeploy does not copy the topic twice."""
+    """The job that copies a Kafka, CDC or HTTP source into its Fluss table, resuming from the
+    committed Kafka offsets (Kafka) or its checkpointed cursor and page (HTTP), so a
+    redeploy does not copy the source twice."""
     name = ingest_job_name(source)
+    jar = []
+    if source["kind"] == "http":
+        from . import httpsource
+        # Loaded per job, never put in the session's flink-lib: see connectors/flink-http-scan.
+        jar = [f"ADD JAR {lit(httpsource.jar_path())};\n"]
     return "\n".join([
         f"-- Materialize source {source['name']} into {fluss_table(source)}\n",
+        *jar,
         session_prelude(env),
         *([rt] if (rt := runtime_sets(ingest_runtime(source), ingest=True)) else []),
         source_ddl(source, name, env),

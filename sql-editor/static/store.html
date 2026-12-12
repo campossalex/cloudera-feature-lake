@@ -147,8 +147,14 @@ function renderFeatures() {
         h("td", stateBadge(f.status.state), f.status.deployment?.error ? h("div.error", { style: { maxWidth: "300px" } }, f.status.deployment.error.slice(0, 200)) : null),
         h("td.small.muted", f.version),
         h("td", h("div.acts",
-          h("button.small" + (running ? "" : ".primary"), { type: "button", onclick: e => act(e.target, () => POST(url + "/deploy", { restart: running }), running ? "Redeployed" : "Deployed").then(refresh) }, running ? "Redeploy" : "Deploy"),
-          running ? h("button.small.danger", { type: "button", onclick: e => act(e.target, () => POST(url + "/stop", { savepoint: true }), "Stopped with a savepoint").then(refresh) }, "Stop") : null)));
+          h("button.small" + (running ? "" : ".primary"), { type: "button", onclick: async e => {
+            if (!await confirmAction(deployConfirm(f.name, running, withGroup(f)))) return;
+            act(e.target, () => POST(url + "/deploy", { restart: running }), running ? "Redeployed" : "Deployed").then(refresh);
+          } }, running ? "Redeploy" : "Deploy"),
+          running ? h("button.small.danger", { type: "button", onclick: async e => {
+            if (!await confirmAction(stopConfirm(f.name, withGroup(f)))) return;
+            act(e.target, () => POST(url + "/stop", { savepoint: true }), "Stopped with a savepoint").then(refresh);
+          } }, "Stop") : null)));
     }))));
 }
 
@@ -264,6 +270,11 @@ $("setCancel").onclick = () => $("setDlg").close();
 $("setForm").addEventListener("submit", async e => {
   e.preventDefault();
   const f = $("setForm");
+  const body = [`Save the settings of ${NAME}. Max staleness and the description apply within 15 s, without redeploying anything.`];
+  if (f.history.checked !== !!st.history)
+    body.push(f.history.checked ? `History turned on: a history table and the job ${st.history_job || "fl-history-" + NAME} are created and start copying every change (one more task slot).`
+                                : `History turned off: the history job is stopped. The history table and its Iceberg data are kept.`);
+  if (!await confirmAction({ title: "Save store settings?", body, ok: "Save" })) return;
   try {
     const r = await PUT(base, { name: st.name, database: st.database, key_column: st.key_column, key_type: st.key_type, buckets: st.buckets,
                       tiering: st.tiering, freshness: st.freshness, description: f.description.value.trim() || null,
@@ -301,8 +312,17 @@ async function renderOffline() {
         h("dt", "Iceberg"), h("dd", snaps)),
       s.deployment?.error ? h("div.error.small", s.deployment.error.slice(0, 300)) : null,
       h("div.row", { style: { marginTop: "10px" } },
-        h("button.small" + (running ? "" : ".primary"), { type: "button", onclick: e => act(e.target, () => POST(`${base}/history/deploy`, { restart: running }), running ? "Redeployed" : "Deployed").then(refresh) }, running ? "Redeploy" : "Deploy"),
-        running ? h("button.small.danger", { type: "button", onclick: e => act(e.target, () => POST(`${base}/history/stop`), "Stopped").then(refresh) }, "Stop") : null,
+        h("button.small" + (running ? "" : ".primary"), { type: "button", onclick: async e => {
+          if (!await confirmAction({ title: `${running ? "Redeploy" : "Deploy"} the history job?`, ok: running ? "Redeploy" : "Deploy",
+              body: running ? `${st.history_job} is stopped with a savepoint and started again. Changes made meanwhile are copied when it resumes.`
+                            : `${st.history_job} starts copying every change of ${NAME} into ${st.history_table} (one task slot).` })) return;
+          act(e.target, () => POST(`${base}/history/deploy`, { restart: running }), running ? "Redeployed" : "Deployed").then(refresh);
+        } }, running ? "Redeploy" : "Deploy"),
+        running ? h("button.small.danger", { type: "button", onclick: async e => {
+          if (!await confirmAction({ title: "Stop the history job?", ok: "Stop", danger: true,
+              body: `${st.history_job} stops copying changes into ${st.history_table}. Changes still in Fluss when you deploy it again are copied then; older ones are missed.` })) return;
+          act(e.target, () => POST(`${base}/history/stop`), "Stopped").then(refresh);
+        } }, "Stop") : null,
         h("button.small", { type: "button", onclick: () => openInEditor(`SET 'execution.runtime-mode' = 'batch';\nSELECT CAST(logged_at AS DATE) AS day, COUNT(*) AS changes, COUNT(DISTINCT ${st.key_column}) AS keys\nFROM ${st.history_table}\nGROUP BY CAST(logged_at AS DATE);`) }, "Query in the SQL editor")),
       h("p.small.muted", "Fluss keeps the table's recent tail; Iceberg keeps everything, readable from Impala in Hue as ", h("code", `${st.database}.${st.name}__history`), "."))));
   GET(`/api/fl/lake/history/${enc(NAME)}`).then(r => snaps.replaceChildren(r.rows.length ? `${r.rows.length >= 20 ? "20+" : r.rows.length} snapshots, the latest ${fmtTime(r.rows[r.rows.length - 1][r.columns.indexOf("committed_at")])}` : "no snapshot yet: the first tiering commit comes within a minute"))
@@ -325,12 +345,20 @@ function renderExpressions() {
         h("td", h("b.mono", e.name), e.description ? h("div.small.muted", e.description) : null), h("td.mono", e.type), h("td", h("code", e.expr)),
         h("td.small.mono", exprNames(e.expr).filter(n => !st.columns.some(c => c.name === n)).join(", ") || h("span.muted", "-")),
         h("td", h("div.acts", h("button.small", { type: "button", onclick: () => { name.value = e.name; type.value = e.type; text.value = e.expr; desc.value = e.description || ""; } }, "Edit"),
-          h("button.small.danger", { type: "button", onclick: ev => act(ev.target, () => save(list.filter((_, j) => j !== i)), "Removed") }, "Remove"))))))) : h("div.empty", "No on-demand column yet."),
+          h("button.small.danger", { type: "button", onclick: async ev => {
+            if (!await confirmAction({ title: `Remove ${e.name}?`, ok: "Remove", danger: true,
+                body: `The Lookup API stops serving ${e.name} within 15 s. Clients and feature sets that ask for it get it no more.` })) return;
+            act(ev.target, () => save(list.filter((_, j) => j !== i)), "Removed");
+          } }, "Remove"))))))) : h("div.empty", "No on-demand column yet."),
     h("div.card", { style: { marginTop: "12px" } },
       h("div.expr-form", h("label.f", h("span", "Name"), name), h("label.f", h("span", "Type"), type), h("label.f", h("span", "Expression"), text),
         h("button.primary", { type: "button", onclick: async ev => {
           err.textContent = "";
           const e = { name: name.value.trim(), type: type.value, expr: text.value.trim(), ...(desc.value.trim() ? { description: desc.value.trim() } : {}) };
+          const exists = list.some(x => x.name === e.name);
+          if (!await confirmAction({ title: `${exists ? "Update" : "Add"} ${e.name || "the column"}?`, ok: exists ? "Update" : "Add",
+              body: [h("p", "The Lookup API serves ", h("code", `${e.name} = ${e.expr}`), " within 15 s, on every lookup of this store."),
+                     exists ? "Clients get the new formula right away." : "No job is deployed: it is computed at lookup time."] })) return;
           try { await save([...list.filter(x => x.name !== e.name), e]); } catch (x) { err.textContent = x.message; }
         } }, "Add or update")),
       h("label.f", { style: { marginTop: "8px" } }, h("span", "Description"), desc), err,
@@ -341,7 +369,14 @@ const pick = s => ({ name: s.name, database: s.database, key_column: s.key_colum
   tiering: s.tiering, freshness: s.freshness, description: s.description, owner: s.owner, max_staleness: s.max_staleness });
 
 function refresh() { load(); diagram.load(); }
-$("deployStore").onclick = e => act(e.target, async () => {
+// A feature of the list with the other members of its job group, for the confirmations.
+const withGroup = f => ({ ...f, group_members: f.job_group ? st.features.filter(o => o.job_group === f.job_group && o.name !== f.name).map(o => o.name) : [] });
+$("deployStore").onclick = async e => {
+  const stopped = st.features.filter(f => f.status.state !== "RUNNING").map(f => f.name);
+  if (!await confirmAction({ title: `Deploy every feature of ${NAME}?`, ok: "Deploy all",
+      body: [`Create or update the store's table, then deploy every feature that isn't running: ${stopped.join(", ") || "none"}.`,
+             "Running features are left alone. Each new job takes a task slot."] })) return;
+  act(e.target, async () => {
   await POST(`${base}/ensure`);
   const errs = [];
   for (const f of st.features) {
@@ -350,9 +385,12 @@ $("deployStore").onclick = e => act(e.target, async () => {
   }
   if (errs.length) throw new Error(errs.join("\n"));
 }, "Every feature deployed").finally(refresh);
+};
 $("delStore").onclick = async e => {
   if (st.features.length) { toast("Delete its features first (each feature page has Delete): their jobs write to this table.", "warn"); return; }
-  if (!confirm(`Delete the store ${NAME} from the registry? The Fluss table ${st.table} is kept.`)) return;
+  if (!await confirmAction({ title: `Delete the store ${NAME}?`, ok: "Delete", danger: true,
+      body: [`${NAME} is removed from the registry, with its settings and on-demand columns. This cannot be undone.`,
+             `The Fluss table ${st.table} and its data are kept.`] })) return;
   await act(e.target, () => DEL(base)); location.href = "/stores";
 };
 load(); diagram.load();

@@ -2,6 +2,7 @@
 # datagen, outlier generator, inference service, SQL editor, bin/submit_sql.py,
 # bin/training_set.py. Installed by bin/services.sh setup.
 flask==3.1.*
+gunicorn==23.*
 requests==2.32.*
 # Avro values for Kafka (bet_settlements, against Cloudera Schema Registry)
 fastavro==1.10.*

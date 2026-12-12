@@ -150,7 +150,7 @@ def describe(s):
             "max_staleness": s.get("max_staleness")}
 
 
-# ── Fluss: one connection, one lookuper per store ────────────────────────────
+# ── Fluss: one connection, a pool of lookupers per store ─────────────────────
 # pyfluss is async; Flask is not. A dedicated event loop runs in a daemon thread and each
 # request submits its lookup there (the pattern of inference_service/app.py).
 
@@ -168,10 +168,27 @@ def fluss_module():
         return None
 
 
+# The client holds each lookup up to this long for others to share its request (Fluss's
+# default is 100 ms, built for Flink's throughput). 0: each lookup is sent at once, with any
+# that arrived together. Needs the pyfluss of bin/pyfluss/ (its queue does not spin at 0);
+# PyPI's rejects the setting and keeps its 100 ms.
+LOOKUP_BATCH_TIMEOUT_MS = os.environ.get("FLUSS_LOOKUP_BATCH_TIMEOUT_MS", "0")
+
+
+def fluss_config(fluss, bootstrap, timeout_ms=LOOKUP_BATCH_TIMEOUT_MS):
+    """A client config with the lookup batch timeout, if this pyfluss knows the setting."""
+    try:
+        return fluss.Config({"bootstrap.servers": bootstrap, "lookup.batch-timeout-ms": str(timeout_ms)})
+    except Exception as e:   # noqa: BLE001 - pyfluss 1.0.0: "Unknown property"
+        print(f"[feature-api] lookup.batch-timeout-ms not supported by this pyfluss ({e}): "
+              "lookups wait up to 100 ms each", flush=True)
+        return fluss.Config({"bootstrap.servers": bootstrap})
+
+
 async def _connect():
     fluss = fluss_module()
     if fluss:
-        _fluss["conn"] = await fluss.FlussConnection.create(fluss.Config({"bootstrap.servers": FLUSS_BOOTSTRAP}))
+        _fluss["conn"] = await fluss.FlussConnection.create(fluss_config(fluss, FLUSS_BOOTSTRAP))
         _fluss["error"] = None
 
 
@@ -192,16 +209,46 @@ def _connect_forever():
 threading.Thread(target=_connect_forever, daemon=True, name="fluss-connect").start()
 
 
-async def _lookuper(s):
-    """A lookuper per store, rebuilt when the store's columns change (an added feature)."""
-    cached = _fluss["lookupers"].get(s["name"])
-    if cached and cached[0] == s["signature"]:
-        return cached[1]
+# pyfluss's client gathers lookups into batches and sends one when 128 are queued or 100 ms
+# have passed (lookup_batch_timeout_ms, not settable from Python), and a Lookuper is locked
+# for the whole of each lookup. With one lookuper, N keys take N × 100 ms. With a lookuper
+# per concurrent lookup, they all go in the same batch: N keys in ~100 ms.
+POOL_MAX = int(os.environ.get("LOOKUP_POOL_MAX", "128"))   # = the client's batch size
+
+
+class LookuperPool:
+    """The lookupers of one store: one is taken per lookup and returned after it. New ones
+    are made while all are busy, up to POOL_MAX; past that, a lookup waits for one. Used
+    only on the event loop thread."""
+
+    def __init__(self, table, signature):
+        self.table, self.signature = table, signature
+        self.free = asyncio.Queue()
+        self.size = 0
+
+    async def lookup(self, key):
+        if not self.free.empty():
+            lk = self.free.get_nowait()
+        elif self.size < POOL_MAX:
+            self.size += 1
+            lk = self.table.new_lookup().create_lookuper()
+        else:
+            lk = await self.free.get()
+        try:
+            return await lk.lookup(key)
+        finally:
+            self.free.put_nowait(lk)
+
+
+async def _pool(s):
+    """A store's pool, rebuilt when the store's columns change (an added feature)."""
+    pool = _fluss["lookupers"].get(s["name"])
+    if pool and pool.signature == s["signature"]:
+        return pool
     import fluss
     table = await _fluss["conn"].get_table(fluss.TablePath(s["database"], s["name"]))
-    lk = table.new_lookup().create_lookuper()
-    _fluss["lookupers"][s["name"]] = (s["signature"], lk)
-    return lk
+    pool = _fluss["lookupers"][s["name"]] = LookuperPool(table, s["signature"])
+    return pool
 
 
 def typed_key(s, raw):
@@ -374,8 +421,8 @@ def lookup_many(s, keys, max_staleness=None, strict=False, params=None):
         raise ConnectionError(_fluss["error"] or "not connected to Fluss yet")
 
     async def run():
-        lk = await _lookuper(s)
-        return await asyncio.gather(*(lk.lookup({s["key_column"]: typed_key(s, k)}) for k in keys))
+        pool = await _pool(s)
+        return await asyncio.gather(*(pool.lookup({s["key_column"]: typed_key(s, k)}) for k in keys))
 
     try:
         rows = asyncio.run_coroutine_threadsafe(run(), _loop).result(timeout=TIMEOUT_S)

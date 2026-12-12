@@ -60,6 +60,8 @@ def register(mcp, fl):
                 "tags": f.get("tags"), "mode": f.get("mode"), "template": f.get("template_label"),
                 "definition": f.get("spec") if f.get("mode") != "sql" else {"sql": f.get("sql")},
                 "outputs": f.get("outputs"), "version": f.get("version"), "job": f.get("job_name"),
+                "job_group": f.get("job_group"),
+                "group_members": [m["name"] for m in f.get("group_members") or []],
                 "job_state": _state(f), "job_error": (f.get("status") or {}).get("error"),
                 "sql": f.get("script"), "sql_error": f.get("script_error"),
                 "deployments": [{k: d.get(k) for k in ("version", "job_id", "state", "started_at", "updated_at", "error")}
@@ -77,7 +79,7 @@ def register(mcp, fl):
 
     @mcp.tool(annotations=READ)
     async def list_sources() -> dict:
-        """The data sources (Kafka topics, CDC tables, Fluss tables), the features that read
+        """The data sources (Kafka topics, CDC tables, Fluss tables, HTTP APIs synced into Fluss), the features that read
         each, and the state of its ingest job when it is materialized into Fluss."""
         return capped({"name": s["name"], "kind": s.get("kind"), "description": s.get("description"),
                        "used_by": s.get("used_by"), "ingest_job": s.get("ingest_job"),

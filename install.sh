@@ -45,7 +45,10 @@ if [ "$RESET" = 1 ]; then ./uninstall.sh --data -y; fi
 # ── 1. Preflight ─────────────────────────────────────────────────────────────
 log "Checking the cluster on $FQDN"
 need() { port_open "$FQDN" "$2" && ok "$1 :$2" || die "$1 is not reachable on $FQDN:$2 ${3:-}"; }
-need Kafka 9092
+# Kafka: this node on a single node, the workers on a multi-node cluster.
+KAFKA_BOOTSTRAP=${KAFKA_BOOTSTRAP:-$(detect_hosts 9092)}
+[ -n "$KAFKA_BOOTSTRAP" ] || die "no Kafka broker on :9092 on $FQDN or on YARN's NodeManagers: set KAFKA_BOOTSTRAP in $FL_HOME/feature-lake.env"
+ok "Kafka $KAFKA_BOOTSTRAP"
 need ZooKeeper 2181
 need "Hive Metastore" 9083
 need "HDFS NameNode" 8020
@@ -69,17 +72,50 @@ if [ -d "$FLUSS_ICEBERG_PLUGIN" ] && ! compgen -G "$FLUSS_ICEBERG_PLUGIN/httpcli
   for _ in $(seq 60); do port_open "$FQDN" 9123 && port_open "$FQDN" 9124 && break; sleep 2; done
   ok "httpclient and httpcore linked; Fluss servers restarted"
 fi
+# Fluss's Iceberg plugin pairs a Jackson-relocated Iceberg (fluss-lake-iceberg) with a plain
+# iceberg-hive-metastore jar: changing a lake table's schema (a new column of a store's
+# history table) then fails with NoSuchMethodError JsonUtil.mapper(). Relocate the jar's
+# Jackson references (bin/patch_fluss_iceberg.py) and restart the Fluss servers once.
+pf=$(sudo FL_HOME="$FL_HOME" "$REPO_DIR/bin/patch_fluss_iceberg.sh") || die "could not patch Fluss's Iceberg plugin: $pf"
+if grep -q '^PATCHED' <<<"$pf"; then
+  if systemctl list-unit-files fluss-coordinator.service >/dev/null 2>&1; then
+    sudo systemctl restart fluss-coordinator fluss-tablet
+    for _ in $(seq 60); do port_open "$FQDN" 9123 && port_open "$FQDN" 9124 && break; sleep 2; done
+    ok "Fluss Iceberg plugin patched; Fluss servers restarted"
+  else
+    warn "Fluss Iceberg plugin patched: restart the Fluss service in Cloudera Manager (until then, new columns can't reach a store's history table)"
+  fi
+fi
 [ -d "$FLINK_HOME/lib" ] || die "Flink not found in $FLINK_HOME (single_node_enable_flink: true)"
 for j in fluss-flink-1.20-1.0.0.jar fluss-lake-iceberg-1.0.0.jar iceberg-flink-runtime-1.20 flink-sql-connector-kafka; do
   ls "$FLINK_HOME"/lib/"$j"* >/dev/null 2>&1 || die "$j missing in $FLINK_HOME/lib: rerun cloudera-ce-aws with ./start.sh cluster --tags flink_libs"
 done
 ok "Flink parcel with the Fluss, Iceberg and Kafka jars"
 yarn node -list >/dev/null 2>&1 || die "YARN does not answer (yarn node -list)"
-# YARN memory, through the Cloudera Manager API: the session needs an 8 GB container and,
-# with the tiering service, ~13 GB in all. Cloudera Manager's defaults are smaller; raise
-# them and restart YARN if needed (bin/yarn_memory.py; CM_PASSWORD, YARN_AUTOCONFIG=0).
+# YARN memory. A single node: the session needs an 8 GB TaskManager container and, with the
+# tiering service, ~13 GB in all; Cloudera Manager's defaults are smaller, so raise them and
+# restart YARN if needed (bin/yarn_memory.py; CM_PASSWORD, YARN_AUTOCONFIG=0).
+# Several NodeManagers: smaller TaskManagers (FLINK_TM_MEMORY, FLINK_TM_SLOTS) that YARN
+# spreads over the workers as jobs need slots, so YARN's settings are left alone.
+read -r YARN_NODES YARN_NODE_MB < <(yarn_nodes)
+if [ "${YARN_NODES:-0}" -gt 1 ]; then
+  FLINK_TM_MEMORY=${FLINK_TM_MEMORY:-4g} FLINK_TM_SLOTS=${FLINK_TM_SLOTS:-10}
+  YARN_AUTOCONFIG=skip
+  # How many TaskManagers fit: YARN's memory less the JobManager (2 GB) and the tiering
+  # service (~4 GB). The app counts these slots as available; Flink starts no more.
+  if [ -z "${FLINK_MAX_SLOTS:-}" ]; then
+    FLINK_MAX_SLOTS=$(( (YARN_NODES * YARN_NODE_MB - 6144) / (${FLINK_TM_MEMORY%g} * 1024) * FLINK_TM_SLOTS ))
+    [ "$FLINK_MAX_SLOTS" -ge "$FLINK_TM_SLOTS" ] || FLINK_MAX_SLOTS=$FLINK_TM_SLOTS
+  fi
+fi
 yrc=0
-yout=$(FQDN=$FQDN python3 bin/yarn_memory.py 2>&1) || yrc=$?
+if [ "${YARN_AUTOCONFIG:-1}" = skip ]; then
+  yout="  $YARN_NODES NodeManagers, the largest ${YARN_NODE_MB} MB: TaskManagers of $FLINK_TM_MEMORY with $FLINK_TM_SLOTS slots each, up to ${FLINK_MAX_SLOTS:-?} slots [ok]"
+  tm_mb=$(( ${FLINK_TM_MEMORY%g} * 1024 ))
+  [ "${YARN_NODE_MB:-0}" -ge "$tm_mb" ] || { yout="NodeManagers have ${YARN_NODE_MB} MB, less than a $FLINK_TM_MEMORY TaskManager: lower FLINK_TM_MEMORY in $FL_HOME/feature-lake.env"; yrc=3; }
+else
+  yout=$(FQDN=$FQDN python3 bin/yarn_memory.py 2>&1) || yrc=$?
+fi
 case $yrc in
   0)  ok "YARN memory: $(echo "$yout" | sed 's/ *\[ok\]//' | paste -sd ';' - | sed 's/;/; /g')" ;;
   10) echo "$yout" | sed 's/^/    /'
@@ -123,7 +159,7 @@ if [ ! -f "$FL_HOME/feature-lake.env" ]; then
 # Written by install.sh on $(date -u +%FT%TZ). Edit and rerun ./install.sh to apply.
 MODE=$NEW_MODE
 FQDN=$FQDN
-KAFKA_BOOTSTRAP=$FQDN:9092
+KAFKA_BOOTSTRAP=$KAFKA_BOOTSTRAP
 FLUSS_BOOTSTRAP=$FQDN:9123
 HMS_URI=thrift://$FQDN:9083
 HDFS_NN=hdfs://$FQDN:8020
@@ -141,6 +177,16 @@ OUTLIERS_PORT=$OUTLIERS_PORT
 INFERENCE_PORT=$INFERENCE_PORT
 FEATURE_API_PORT=$FEATURE_API_PORT
 SCHEMA_REGISTRY_URL=$SCHEMA_REGISTRY_URL
+# The Flink session's TaskManagers (empty: 8g with 20 slots, one per node).
+FLINK_TM_MEMORY=${FLINK_TM_MEMORY:-}
+FLINK_TM_SLOTS=${FLINK_TM_SLOTS:-}
+FLINK_MAX_SLOTS=${FLINK_MAX_SLOTS:-}
+YARN_AUTOCONFIG=${YARN_AUTOCONFIG:-}
+# Secrets of HTTP API sources: a source refers to them as \${NAME}; they are filled in only
+# when its ingest job is submitted, never stored in the registry. For example:
+# HUBSPOT_TOKEN=pat-eu1-...
+# SALESFORCE_CLIENT_ID=...
+# SALESFORCE_CLIENT_SECRET=...
 EOF
 fi
 set -a; . "$FL_HOME/feature-lake.env"; set +a
@@ -175,11 +221,13 @@ esac
 
 # ── 5. Kafka topics ──────────────────────────────────────────────────────────
 log "Creating Kafka topics"
+# One replica per broker, up to 3.
+KAFKA_RF=$(tr ',' '\n' <<<"$KAFKA_BOOTSTRAP" | grep -c .); [ "$KAFKA_RF" -le 3 ] || KAFKA_RF=3
 existing=$(kafka-topics --bootstrap-server "$KAFKA_BOOTSTRAP" --list 2>/dev/null || true)
 for t in bets bet_settlements login_events risk_scores risk_scores_flask; do
   if grep -qx "$t" <<<"$existing"; then ok "$t (exists)"; continue; fi
   kafka-topics --bootstrap-server "$KAFKA_BOOTSTRAP" --create --topic "$t" \
-    --partitions 4 --replication-factor 1 >/dev/null 2>&1 && ok "$t" || die "could not create topic $t"
+    --partitions 4 --replication-factor "$KAFKA_RF" >/dev/null 2>&1 && ok "$t" || die "could not create topic $t"
 done
 
 # ── 6. PostgreSQL :5433 ──────────────────────────────────────────────────────

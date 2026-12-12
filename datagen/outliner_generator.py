@@ -24,10 +24,12 @@ from faker import Faker
 from flask import Flask, Response, jsonify
 from kafka import KafkaProducer
 
+import mock_crm
 from avro_kafka import AvroValues, money, now_millis
 
 fake = Faker()
 app  = Flask(__name__)
+app.register_blueprint(mock_crm.bp)   # mock HubSpot, read by the crm_contacts HTTP source
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 config = configparser.ConfigParser()
@@ -126,6 +128,17 @@ OUTLINER_PLAYERS = [
     {"player_id": "STREAK_001", "username": "streaky_player_001","kyc_tier": "STANDARD", "country": "DE"},
     {"player_id": "SPIKE_001",  "username": "spiky_staker_001",  "kyc_tier": "STANDARD", "country": "IE"},
 ]
+
+def list_players():
+    """Every player id in PostgreSQL: the mock CRM keeps one contact per player."""
+    conn = psycopg2.connect(host=PG_HOST, port=PG_PORT, dbname=PG_DB, user=PG_USER, password=PG_PASS)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT player_id FROM public.players")
+            return [r[0] for r in cur.fetchall()]
+    finally:
+        conn.close()
+
 
 def seed_outliners():
     log("Seeding outliner players into PostgreSQL...")
@@ -443,7 +456,8 @@ def main():
     global settlement_avro
     settlement_avro = AvroValues(SCHEMA_REGISTRY, T_SETTLEMENTS, "bet_settlement.avsc")
     seed_outliners()
-    print(f"Outliner UI ready at http://0.0.0.0:9050")
+    mock_crm.start(list_players)
+    print(f"Outliner UI ready at http://0.0.0.0:9050 (mock HubSpot: POST /crm/v3/objects/contacts/search)")
     app.run(host="0.0.0.0", port=9050, threaded=True)
 
 

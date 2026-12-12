@@ -16,8 +16,19 @@ ROWS = {"BOT_001": {"player_id": "BOT_001", "bets_last_10min": 23, "balance": de
 
 
 class FakeLookuper:
+    """Like pyfluss's: locked for the whole of a lookup, which waits for its batch."""
+    made = 0
+
+    def __init__(self):
+        import asyncio
+        self.lock = asyncio.Lock()
+        FakeLookuper.made += 1
+
     async def lookup(self, key):
-        return ROWS.get(key["player_id"])
+        import asyncio
+        async with self.lock:
+            await asyncio.sleep(0.05)
+            return ROWS.get(key["player_id"])
 
 
 class FakeTable:
@@ -88,6 +99,29 @@ class FeatureApiTest(unittest.TestCase):
 
     def test_unknown_store(self):
         self.assertEqual(self.c.get("/v1/stores/nope/x").status_code, 404)
+
+    def test_concurrent_keys_share_a_batch(self):
+        # One lookuper would take 40 x 50 ms = 2 s; a pool sends them together.
+        import time
+        t = time.perf_counter()
+        r = self.c.post("/v1/stores/player_feature_store/lookup", json={"keys": ["BOT_001"] * 40})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(all(x["found"] for x in r.get_json()["results"]))
+        self.assertLess(time.perf_counter() - t, 0.6)
+        made = FakeLookuper.made
+        self.c.post("/v1/stores/player_feature_store/lookup", json={"keys": ["BOT_001"] * 40})
+        self.assertEqual(FakeLookuper.made, made)              # lookupers are reused
+
+    def test_lookup_batch_timeout_config(self):
+        cfg = self.mod.fluss_config(fake_fluss, "f:9123", 1)
+        self.assertEqual(cfg, {"bootstrap.servers": "f:9123", "lookup.batch-timeout-ms": "1"})
+
+        def old_config(props):           # pyfluss 1.0.0 rejects keys it does not know
+            if "lookup.batch-timeout-ms" in props:
+                raise ValueError("Unknown property: lookup.batch-timeout-ms")
+            return props
+        old = types.SimpleNamespace(Config=old_config)
+        self.assertEqual(self.mod.fluss_config(old, "f:9123", 1), {"bootstrap.servers": "f:9123"})
 
     def test_batch(self):
         r = self.c.post("/v1/stores/player_feature_store/lookup", json={"keys": ["BOT_001", "NOPE"]})

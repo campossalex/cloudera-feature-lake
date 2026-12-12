@@ -36,9 +36,18 @@ class ApiTest(unittest.TestCase):
         j = self.c.get("/api/fl/jobs").get_json()
         names = [x["name"] for x in j["jobs"]]
         self.assertIn("fl-ingest-bets", names)
-        self.assertIn("fl-player_feature_store-bets_last_10min", names)
+        self.assertIn("fl-player_feature_store-g-bets_10min", names)      # bets_last_10min + stake_sum_10min
         self.assertIn("fl-history-player_feature_store", names)
-        self.assertEqual(len(names), 9)            # 3 ingest jobs + 5 features + 1 history
+        self.assertEqual(len(names), 11)           # 4 ingest jobs (one an HTTP API) + 7 features in 6 jobs + 1 history
+        self.assertIn("fl-ingest-crm_contacts", names)
+        kinds = {x["name"]: (x["kind"], x["ref"]) for x in j["jobs"]}
+        self.assertEqual(kinds["fl-player_feature_store-g-bets_10min"], ("group", "player_feature_store.bets_10min"))
+        f = self.c.get("/api/fl/stores/player_feature_store/features/stake_sum_10min").get_json()
+        self.assertEqual(f["job_group"], "bets_10min")
+        self.assertEqual([m["name"] for m in f["group_members"]], ["bets_last_10min"])
+        # The shared job's script with the members that run (none yet) plus this one.
+        self.assertIn("'pipeline.name' = 'fl-player_feature_store-g-bets_10min'", f["script"])
+        self.assertIn("CAST(SUM(amount) OVER w AS DECIMAL(14,2))", f["script"])
         self.assertEqual(j["databases"], ["betting"])
         self.assertTrue(all(x["state"] == "NOT_DEPLOYED" for x in j["jobs"]))
 

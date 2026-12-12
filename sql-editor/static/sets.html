@@ -130,15 +130,23 @@ function body() {
            tags: $("sTags").value, max_staleness: $("sStale").value === "" ? null : +$("sStale").value, strict: $("sStrict").checked,
            features: [...selected] };
 }
-$("saveBtn").onclick = e => act(e.target, async () => {
+$("saveBtn").onclick = async e => {
+  const b0 = body();
+  if (b0.name && !await confirmAction({ title: IS_NEW ? `Create the feature set ${b0.name}?` : `Save ${NAME}?`, ok: IS_NEW ? "Create" : "Save",
+      body: [IS_NEW ? `A set of ${b0.features.length} columns, served in one call by the Lookup API within 15 s.`
+                    : `${b0.features.length} columns. A change of its columns makes a new version; clients calling ${NAME} get the new list within 15 s.`] })) return;
+  act(e.target, async () => {
   const b = body();
   if (!b.name) throw new Error("Give the set a name");
   const r = IS_NEW ? await POST("/api/fl/sets", b) : await PUT(`/api/fl/sets/${enc(NAME)}`, b);
   if (IS_NEW) { location.href = `/sets/${enc(r.name)}`; return; }
   fs = { ...fs, ...r }; $("title").replaceChildren(r.name, " ", h("span.tag", `v${r.version}`)); renderTry();
 }, "Saved: the Lookup API serves it within 15 s").catch(err => $("err").textContent = err.message);
+};
 $("delBtn").onclick = async e => {
-  if (!confirm(`Delete the feature set ${NAME}?`)) return;
+  if (!await confirmAction({ title: `Delete the feature set ${NAME}?`, ok: "Delete", danger: true,
+      body: [`${NAME} and its versions are removed. Clients that call /v1/sets/${NAME} get an error from then on. This cannot be undone.`,
+             "The features and their columns are not touched."] })) return;
   await act(e.target, () => DEL(`/api/fl/sets/${enc(NAME)}`)); location.href = "/sets";
 };
 

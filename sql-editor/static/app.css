@@ -83,7 +83,7 @@ table.t.data td { font-family: var(--mono); font-size: 12px; white-space: nowrap
 /* ── tags and status ── */
 .tag { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 11.5px;
        font-weight: 600; background: var(--stmt-bg); color: var(--muted); white-space: nowrap; vertical-align: 1px; }
-.tag.kafka { color: var(--kafka); } .tag.fluss { color: var(--info); } .tag.cdc { color: var(--cdc); }
+.tag.kafka { color: var(--kafka); } .tag.fluss { color: var(--info); } .tag.cdc { color: var(--cdc); } .tag.http { color: var(--accent); }
 .tag.dim { color: var(--cdc); } .tag.feat { color: var(--info); } .tag.key { color: var(--warn); }
 .state { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
 .state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
@@ -133,6 +133,9 @@ dialog::backdrop { background: rgba(10, 12, 18, .45); }
 dialog form { padding: 18px 20px; }
 dialog h2 { margin-top: 0; }
 dialog .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+dialog.confirm { width: min(480px, calc(100vw - 32px)); }
+dialog.confirm p { margin: 8px 0 0; line-height: 1.45; }
+dialog.confirm .mono { font-size: 12px; }
 
 /* ── feature picker (picker.js: feature sets) ── */
 .picker input[type=search] { width: 100%; margin-bottom: 6px; }

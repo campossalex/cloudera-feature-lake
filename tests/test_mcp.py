@@ -117,7 +117,7 @@ class McpTest(unittest.TestCase):
         self.assertTrue(r["defaulted"])
         self.assertEqual(r["feature"], "bets_last_10min")
         self.assertEqual(r["checks"]["max"], 500)
-        self.assertEqual(r["job"], "fl-player_feature_store-bets_last_10min")
+        self.assertEqual(r["job"], "fl-player_feature_store-g-bets_10min")
         err, r = self.call("explain_value", {"store": "player_feature_store", "key": "BOT_001", "column": "stake_ratio"})
         self.assertEqual(r["params_needed"], ["stake"])
         err, r = self.call("explain_value", {"store": "player_feature_store", "key": "BOT_001", "column": "nope"})
@@ -150,7 +150,7 @@ class McpTest(unittest.TestCase):
     def test_ops_and_errors(self):
         err, r = self.call("job_status", {"name": "bets_last_10min"})
         self.assertFalse(err, r)
-        self.assertEqual(r["items"][0]["name"], "fl-player_feature_store-bets_last_10min")
+        self.assertEqual(r["items"][0]["name"], "fl-player_feature_store-g-bets_10min")
         err, r = self.call("recent_alerts", {"limit": 5})
         self.assertEqual(r["items"], [])
         err, r = self.call("feature_trend", {"store": "player_feature_store", "feature": "bets_last_10min", "days": 400})

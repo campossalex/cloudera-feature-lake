@@ -23,6 +23,9 @@ DEFINITION = """definition: a feature as the app's wizard writes it, e.g.
    "last_updated": "event"}
 templates: window_agg (COUNT, SUM, AVG, MIN, MAX, COUNT_DISTINCT over a window) and latest
 (the latest value of source columns). Expert mode: {"mode": "sql", "sql": "SELECT <key>, ... FROM ..."}.
+Job group: window_agg features with the same source, window, time, filter, reset and runtime
+settings can share one Flink job: add "job_group": "<name>" to spec (each member keeps its own
+aggregate, column, checks and reset value). Deploying a member redeploys the group's job.
 describe_feature on an existing feature shows a complete, working definition."""
 
 

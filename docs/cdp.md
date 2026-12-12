@@ -58,7 +58,15 @@ the materialization and `avg_stake_7d`) and calls `bin/fl.py deploy-all --all`. 
 2. creates each materialized source's Fluss table, sets the HDFS ACLs its Iceberg twin needs,
    and deploys its ingest job `fl-ingest-<source>`;
 3. deploys one job per feature, `fl-<store>-<feature>`, each in its own gateway session with
-   the generated source DDL, then records the deployment in the registry.
+   the generated source DDL, then records the deployment in the registry. Window features
+   that name the same **job group** (`spec.job_group`) run as one job instead,
+   `fl-<store>-g-<group>`: one read of the source, one OVER window computing every member's
+   aggregate, one INSERT writing all their columns, one slot. Members must share the source,
+   window, time, filter, reset and runtime settings (checked on save); each keeps its own
+   aggregate, column, checks, default and versions. Deploying or stopping a member redeploys
+   the group's job with the members that should run (stopped with the last one); a changed
+   member list is a new query, so the job starts without window state and refills within one
+   window. In the seed, `bets_last_10min` and `stake_sum_10min` share `bets_10min`.
 
 A job that already runs is left alone. Stopping a feature from the app takes a savepoint;
 redeploying resumes from it, or from the last retained checkpoint, when the generated SQL has
@@ -72,8 +80,8 @@ is submitted): `risk-score-log-postgres` from `06`, and `risk-scoring-kafka-v2` 
 
 | Mode | Jobs |
 |---|---|
-| complete | `fl-ingest-{bets,bet_settlements,login_events}`, five `fl-player_feature_store-*`, two scoring jobs: 10 |
-| simple | four `fl-player_feature_store-*` (no `avg_stake_7d`), two scoring jobs: 6 |
+| complete | `fl-ingest-{bets,bet_settlements,login_events}`, five `fl-player_feature_store-*` (six features, two in one job group), two scoring jobs: 10 |
+| simple | four `fl-player_feature_store-*` (five features, no `avg_stake_7d`), two scoring jobs: 6 |
 
 The tiering service is its own YARN application, not a job in the session.
 
@@ -101,6 +109,21 @@ The tiering service is its own YARN application, not a job in the session.
   `bin/fl.py import defs.json` restores it.
 
 ## Gotchas
+
+- **Fluss can't change a lake table's schema out of the box.** The parcel's Iceberg plugin
+  (`lib/fluss/plugins/iceberg`) pairs `fluss-lake-iceberg-1.0.0.jar`, whose Iceberg 1.10.1 has
+  Jackson relocated to `org.apache.iceberg.shaded.com.fasterxml`, with a plain
+  `iceberg-hive-metastore-1.10.1.jar`. Creating a lake table works, but an `ALTER TABLE … ADD`
+  on one (a new feature column reaching a store's history table) fails in the coordinator with
+  `NoSuchMethodError … JsonUtil.mapper()`. `install.sh` runs `bin/patch_fluss_iceberg.sh`,
+  which rewrites that jar's Jackson references to the relocated package (one class,
+  `HMSTablePropertyHelper`; the original is kept in `/opt/feature-lake/backup`), then the Fluss
+  service needs one restart in Cloudera Manager. A parcel redeploy undoes the patch: rerun the
+  script. Until then the app keeps the history without the new column and says so.
+- **The Fluss coordinator reads Iceberg metadata the tiering service wrote.** Tiering runs as
+  `flink`, so the app's HDFS ACL on `<db>.db` (current and default) grants `fluss` as well as
+  `flink` and the app's user; without it the same `ALTER TABLE` fails with
+  `Permission denied: user=fluss`.
 
 - **Fluss server off by default.** `single_node_enable_fluss_server` is `false` in
   cloudera-ce-aws. Preflight fails on `:9123` with the fix: set it to `true` and run
@@ -275,6 +298,27 @@ too: the Flink UI's overview shows what is free.
 
 `bin/fl.py profile <store> <feature> --days N`, `sets` and `set-lookup` do the same from a
 shell.
+
+### HTTP API sources
+
+An HTTP source's ingest job, `fl-ingest-<source>`, runs the `http-scan` connector from
+`/opt/feature-lake/connectors/flink-http-scan.jar`. The job script loads it with `ADD JAR`,
+so it is not in `flink-lib` and adding or upgrading it needs no session restart: rebuild with
+`connectors/flink-http-scan/build.sh`, rerun `bin/render.sh`, redeploy the source.
+
+- **Secrets:** a source stores `${NAME}` references; the app fills them from
+  `feature-lake.env` (exported to the app by `bin/services.sh`) only when it submits the job.
+  After adding or changing a secret: `bin/services.sh restart editor`, then redeploy the
+  source. A missing variable fails the deploy with its name; the shown SQL keeps the
+  reference.
+- **Where it is:** the job's checkpoints hold the cursor and the page. `flink list` / the
+  Flink UI show it like any ingest job; its log names each sync (`pages`, `records`,
+  `requests`, the new cursor).
+- **The demo's mock CRM:** `POST http://<node>:9050/crm/v3/objects/contacts/search`
+  (HubSpot's search shape, 100 per page), one contact per player, a few changing each minute.
+  `GET /crm/v3/objects/contacts/_stats` counts them.
+- **A real CRM:** set the token in `feature-lake.env`, then on the source page pick the
+  HubSpot or Salesforce preset (or change `crm_contacts`' URL and auth) and redeploy.
 
 ### The MCP server (agents)
 

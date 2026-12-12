@@ -123,7 +123,7 @@ def source_get(name):
                  "union" if spec.get("history") and spec.get("source") == name else
                  "fluss" if sqlgen.is_materialized(src) else src["kind"])
         job = sqlgen.job_name(f)
-        st = engine().job_status(job)
+        st = engine().feature_status(f)
         usage.append({"store": f["store"], "feature": f["name"], "description": f.get("description"),
                       "outputs": [o["name"] for o in f.get("outputs") or []], "reads": reads,
                       "job_name": job, "state": (st or {}).get("state")})
@@ -164,6 +164,11 @@ def source_delete(name):
 @bp.post("/api/fl/sources/<name>/sample")
 @handle
 def source_sample(name):
+    src = reg().source(name)
+    if src["kind"] == "http":
+        from . import httpsource   # the API's first page, read in Python: no job needed
+        cols, rows = httpsource.sample(src, int(body().get("limit", 10)))
+        return jsonify({"columns": cols, "rows": rows, "from": "api"})
     cols, rows = engine().sample_source(name, int(body().get("limit", 10)))
     return jsonify({"columns": cols, "rows": rows})
 
@@ -207,12 +212,23 @@ def discover():
         return jsonify(discovery.discover_kafka_json(c.get("bootstrap") or env["kafka_bootstrap"], c["topic"]))
     if kind == "fluss":
         return jsonify(discovery.discover_fluss(env, c.get("database"), c.get("table")))
+    if kind == "http":
+        from . import httpsource
+        return jsonify(httpsource.discover({"name": b.get("name") or "new", "kind": "http", "connection": c}))
     if kind in ("cdc_postgres", "cdc_mysql"):
         if c.get("password") == MASK and b.get("name"):
             c["password"] = (reg().source(b["name"]).get("connection") or {}).get("password")
         fn = discovery.discover_postgres if kind == "cdc_postgres" else discovery.discover_mysql
         return jsonify(fn(c, c.get("table")))
     raise sqlgen.DefinitionError(f"unknown source kind {kind}")
+
+
+@bp.get("/api/fl/http-presets")
+@handle
+def http_presets():
+    """Form defaults of the HTTP API source kind (generic, HubSpot, Salesforce)."""
+    from . import httpsource
+    return jsonify({"presets": httpsource.PRESETS, "pagination": httpsource.PAGINATION, "auth": httpsource.AUTH})
 
 
 @bp.get("/api/fl/runtime-info")
@@ -267,7 +283,9 @@ def store_summary(st):
                        "description": f.get("description"), "desired_state": f["desired_state"],
                        "tags": f.get("tags") or [], "owner": f.get("owner"),
                        "version": f["version"], "template": graph._template_label(f),
-                       "status": engine().job_status(sqlgen.job_name(f))} for f in feats]
+                       "status": engine().feature_status(f), "job_name": sqlgen.job_name(f),
+                       "job_group": sqlgen.job_group(f),
+                       "group_spec": sqlgen.group_signature(f) if sqlgen.job_group(f) else None} for f in feats]
     st["table"] = sqlgen.store_table(st)
     if st.get("history"):
         st["history_table"] = offline.history_table(st)
@@ -353,11 +371,21 @@ def feature_detail(store, name):
     f = reg().feature(store, name)
     jn = sqlgen.job_name(f)
     f["job_name"] = jn
-    f["status"] = engine().job_status(jn)
+    f["status"] = engine().feature_status(f)
     f["deployments"] = reg().deployments(jn)
     f["template_label"] = graph._template_label(f)
+    group = sqlgen.job_group(f)
+    f["job_group"] = group
+    members = reg().group_members(store, group) if group else []
+    f["group_members"] = [{"name": m["name"], "outputs": [o["name"] for o in m["outputs"]],
+                           "desired_state": m["desired_state"]} for m in members if m["name"] != name]
     try:
-        f["script"] = engine().feature_script(store, name, f)
+        if group:
+            # The script the group's job runs with this feature in it.
+            run = [m for m in members if m["desired_state"] == "running" or m["name"] == name]
+            f["script"] = sqlgen.group_script(reg().store(store), group, run, engine().sources_by_name(), engine().env)
+        else:
+            f["script"] = engine().feature_script(store, name, f)
         f["script_error"] = None
     except sqlgen.DefinitionError as e:
         f["script"], f["script_error"] = None, str(e)
@@ -426,8 +454,16 @@ def draft(store, name=None):
 def feature_sql(store):
     """The script an unsaved definition generates: the wizard shows it live."""
     f = draft(store)
-    return jsonify({"script": sqlgen.feature_script(reg().store(store), f, engine().sources_by_name(), engine().env),
-                    "job_name": sqlgen.job_name(f)})
+    group = sqlgen.job_group(f)
+    if group:
+        # The group's job with this draft in it: the running members plus this one.
+        others = [m for m in reg().group_members(store, group) if m["name"] != f["name"]]
+        sqlgen.check_group(f, others)
+        run = [m for m in others if m["desired_state"] == "running"] + [f]
+        script = sqlgen.group_script(reg().store(store), group, run, engine().sources_by_name(), engine().env)
+    else:
+        script = sqlgen.feature_script(reg().store(store), f, engine().sources_by_name(), engine().env)
+    return jsonify({"script": script, "job_name": sqlgen.job_name(f)})
 
 
 @bp.post("/api/fl/stores/<store>/validate")
@@ -511,7 +547,7 @@ def overview():
     feats = reg().features()
     states = {}
     for f in feats:
-        s = e.job_status(sqlgen.job_name(f))["state"]
+        s = e.feature_status(f)["state"]
         states[s] = states.get(s, 0) + 1
     return jsonify({"sources": len(reg().sources()), "stores": len(reg().stores()), "features": len(feats),
                     "job_states": states, "flink_error": e.jobs_cache.get("error"), "last_error": e.last_error})
@@ -543,10 +579,14 @@ def export():
 
 
 def simple_mode(data):
-    """No lake: sources are read directly, features that need history are left out."""
+    """No lake: sources are read directly, features that need history are left out. An HTTP
+    source keeps its Fluss table (the only way it is read), untiered."""
     data = copy.deepcopy(data)
     for s in data.get("sources", []):
-        s["materialize"] = None
+        if s.get("kind") == "http" and s.get("materialize"):
+            s["materialize"] = {**s["materialize"], "tiering": False}
+        else:
+            s["materialize"] = None
     dropped = {(f["store"], o["name"]) for f in data.get("features", []) if (f.get("spec") or {}).get("history")
                for o in f.get("outputs") or []}
     data["features"] = [f for f in data.get("features", []) if not (f.get("spec") or {}).get("history")]

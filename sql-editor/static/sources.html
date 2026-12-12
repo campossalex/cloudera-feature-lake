@@ -28,7 +28,10 @@
   legend { font-weight: 650; font-size: 13px; padding: 0 6px; }
   .hint { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
   #cols td:nth-child(4), #cols td:last-child { width: 34px; text-align: center; }
-  .kinds { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .kinds { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+  #conn .wide { grid-column: 1 / -1; }
+  #conn textarea { font-family: var(--mono, monospace); font-size: 12px; min-height: 64px; }
+  #conn h4 { grid-column: 1 / -1; margin: 10px 0 0; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
   .kinds button { flex-direction: column; gap: 2px; padding: 10px 6px; }
   .kinds button.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
   .kinds button span { font-size: 11.5px; color: var(--muted); }
@@ -100,6 +103,7 @@
             <button type="button" data-kind="fluss"><b>Fluss</b><span>log or PK table</span></button>
             <button type="button" data-kind="cdc_postgres"><b>PostgreSQL</b><span>Flink CDC</span></button>
             <button type="button" data-kind="cdc_mysql"><b>MySQL</b><span>Flink CDC</span></button>
+            <button type="button" data-kind="http"><b>HTTP API</b><span>REST · GraphQL · CRM</span></button>
           </div>
           <div class="grid2" style="margin-top:12px">
             <label class="f"><span>Name</span><input id="sName" pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="orders"><small>Features refer to it as &lt;name&gt;_live.</small></label>
@@ -118,12 +122,12 @@
         </fieldset>
         <fieldset>
           <legend>Schema</legend>
-          <table class="t" id="cols"><thead><tr><th>Column</th><th>Type</th><th>Computed as</th><th title="Copied into the materialized Fluss table">Mat.</th><th></th></tr></thead><tbody></tbody></table>
+          <table class="t" id="cols"><thead><tr><th>Column</th><th>Type</th><th class="pathCol" hidden title="Where the value is in each API record: a dotted path such as properties.vip_tier (empty: the column name)">JSON path</th><th>Computed as</th><th title="Copied into the materialized Fluss table">Mat.</th><th></th></tr></thead><tbody></tbody></table>
           <button type="button" class="small" id="addCol" style="margin-top:6px">+ Column</button>
           <div class="grid2" style="margin-top:12px">
             <label class="f"><span>Event time (watermark)</span><select id="wmCol"></select></label>
             <label class="f"><span>Out-of-orderness, s</span><input id="wmDelay" type="number" min="0" value="5"></label>
-            <label class="f" id="pkBox"><span>Primary key</span><input id="sPk" class="mono" placeholder="id"><small>CDC: the table's key (comma-separated).</small></label>
+            <label class="f" id="pkBox"><span>Primary key</span><input id="sPk" class="mono" placeholder="id"><small>CDC: the table's key. HTTP API: the record's id; each sync upserts by it (comma-separated).</small></label>
           </div>
         </fieldset>
         <fieldset id="matBox">
@@ -252,6 +256,7 @@ $("storeFilter").onchange = () => {
 };
 function connSummary(s) {
   const c = s.connection || {};
+  if (s.kind === "http") { try { const u = new URL(c.url, "https://instance"); return `${c.method || "GET"} ${c.url.startsWith("/") ? "" : u.host}${u.pathname}`; } catch { return c.url; } }
   if (s.kind === "kafka") return `topic ${c.topic}`;
   if (s.kind === "fluss") return `fluss.${c.database}.${c.table}`;
   return `${c.host}:${c.port || ""}/${c.database}.${c.schema ? c.schema + "." : ""}${c.table}`;
@@ -262,8 +267,13 @@ function setKind(k, keep = {}) {
   kind = k;
   document.querySelectorAll("[data-kind]").forEach(b => b.classList.toggle("on", b.dataset.kind === k));
   $("fmtBox").hidden = k !== "kafka";
-  $("pkBox").hidden = !k.startsWith("cdc");
+  $("pkBox").hidden = !(k.startsWith("cdc") || k === "http");
   $("matBox").hidden = k === "fluss";
+  document.querySelectorAll(".pathCol").forEach(c => c.hidden = k !== "http");
+  // An HTTP source is always synced into Fluss: its ingest job is the only reader of the API.
+  $("mOn").disabled = k === "http";
+  if (k === "http") { $("mOn").checked = true; matVisibility(); }
+  if (k === "http") { httpForm(keep); changed(); return; }
   $("conn").replaceChildren(...CONN[k].map(([key, label, ph, list, onlyFmt, type]) => {
     const v = keep[key];
     const input = Array.isArray(ph)
@@ -285,6 +295,7 @@ function colRow(c = {}) {
   const tr = h("tr",
     h("td", h("input.mono", { value: c.name || "", "aria-label": "Column name" })),
     h("td", h("select", { "aria-label": "Type" }, TYPES.concat(TYPES.includes(c.type) || !c.type ? [] : [c.type]).map(t => h("option", { selected: t === (c.type || "STRING") }, t)))),
+    h("td.pathCol", { hidden: kind !== "http" }, h("input.mono", { value: c.path || "", placeholder: "(the column name)", "aria-label": "JSON path", "data-role": "path" })),
     h("td", h("input.mono", { value: c.expr || "", placeholder: "(read from the source)", "aria-label": "Computed expression" })),
     h("td", h("input", { type: "checkbox", checked: c.materialize !== false, title: "Copy into the materialized table", "aria-label": "Materialize" })),
     h("td", h("button.small", { type: "button", title: "Remove", onclick: () => { tr.remove(); wmOptions(); changed(); } }, "✕")));
@@ -292,8 +303,10 @@ function colRow(c = {}) {
 }
 function readCols() {
   return [...$("cols").tBodies[0].rows].map(r => {
-    const i = r.querySelectorAll("input, select");
+    const path = r.querySelector("[data-role=path]");
+    const i = [...r.querySelectorAll("input, select")].filter(x => x !== path);
     const c = { name: i[0].value.trim(), type: i[1].value };
+    if (kind === "http" && path.value.trim()) c.path = path.value.trim();
     if (i[2].value.trim()) c.expr = i[2].value.trim();
     if (!i[3].checked) c.materialize = false;
     return c;
@@ -305,8 +318,8 @@ function wmOptions(cur) {
   $("wmCol").replaceChildren(h("option", { value: "" }, "(none: processing time only)"), ...ts.map(t => h("option", { selected: t === cur }, t)));
 }
 function readForm() {
-  const conn = {};
-  $("conn").querySelectorAll("[data-k]").forEach(el => {
+  const conn = kind === "http" ? readHttp() : {};
+  if (kind !== "http") $("conn").querySelectorAll("[data-k]").forEach(el => {
     if (el.closest("[hidden]")) return;
     const v = el.value.trim(); if (v !== "") conn[el.dataset.k] = el.dataset.k === "port" ? +v : v;
   });
@@ -314,7 +327,7 @@ function readForm() {
               tags: $("sTags").value.split(/[,\s]+/).map(t => t.replace(/^#/, "").toLowerCase()).filter(Boolean), owner: $("sOwner").value.trim() || null };
   if (kind === "kafka") s.format = $("sFormat").value;
   if ($("wmCol").value) s.watermark = { column: $("wmCol").value, delay_seconds: +$("wmDelay").value || 0 };
-  if (kind.startsWith("cdc") && $("sPk").value.trim()) s.primary_key = $("sPk").value.split(",").map(x => x.trim()).filter(Boolean);
+  if ((kind.startsWith("cdc") || kind === "http") && $("sPk").value.trim()) s.primary_key = $("sPk").value.split(",").map(x => x.trim()).filter(Boolean);
   if (kind !== "fluss" && $("mOn").checked) {
     s.materialize = { database: $("mDb").value.trim() || "sources", table: $("mTable").value.trim() || s.name, buckets: +$("mBuckets").value || 4,
                       tiering: $("mTier").checked, freshness: $("mFresh").value.trim() || "30s" };
@@ -360,7 +373,13 @@ async function edit(name) {
     $("edStatus").replaceChildren(kindTag(s.kind), (s.tags || []).map(t => h("span.tag", "#" + t)),
       s.owner ? h("span.muted", "owner " + s.owner) : null, s.description ? h("span.muted", s.description) : null);
     if (s.ingest_job) $("result").replaceChildren(h("div.small", "Ingest job ", h("span.mono", s.ingest_job), ": ", stateBadge(s.ingest_status?.state), " ",
-      h("button.small", { type: "button", onclick: e => act(e.target, () => POST(`/api/fl/sources/${enc(name)}/deploy`, { restart: s.ingest_status?.state === "RUNNING" }), "Ingest job deployed").then(() => edit(name)) },
+      h("button.small", { type: "button", onclick: async e => {
+        const running = s.ingest_status?.state === "RUNNING";
+        if (!await confirmAction({ title: `${running ? "Redeploy" : "Deploy"} the ingest job of ${name}?`, ok: running ? "Redeploy" : "Deploy",
+              body: running ? `fl-ingest-${name} is stopped with a savepoint and started again; it resumes from its committed Kafka offsets.`
+                              : `fl-ingest-${name} starts copying ${name} into its Fluss table (one task slot), from its committed Kafka offsets.` })) return;
+        act(e.target, () => POST(`/api/fl/sources/${enc(name)}/deploy`, { restart: running }), "Ingest job deployed").then(() => edit(name));
+      } },
         s.ingest_status?.state === "RUNNING" ? "Redeploy" : "Deploy")));
   } catch (e) { openEditor(name); $("edStatus").replaceChildren(h("span.error", e.message)); }
 }
@@ -368,6 +387,96 @@ function newSource() {
   editing = null; current = null;
   openEditor("Register a source"); $("del").hidden = true; $("edStatus").replaceChildren();
   writeForm({ kind: "kafka", connection: { startup: "earliest" }, columns: [] });
+}
+
+// ── HTTP API sources: request, records, pagination, incremental sync, auth ──
+// Every field maps to a key of the definition ("pagination.cursor_path" → {pagination:
+// {cursor_path}}); presets only fill the form. Secrets are ${ENV_VAR} references to
+// feature-lake.env: the registry never stores them.
+let HTTP = null;   // presets, from the API
+const PAGE_FIELDS = {
+  none: [],
+  next_url: [["pagination.next_path", "Next URL at", "nextRecordsUrl"]],
+  cursor: [["pagination.cursor_path", "Cursor at", "paging.next.after  ($last.id: the last record's id)"],
+           ["pagination.cursor_param", "Send it as", "query:after  or  body:variables.after"]],
+  offset: [["pagination.offset_param", "Offset parameter", "query:offset"], ["pagination.limit", "Page size", "100"]],
+  page: [["pagination.page_param", "Page parameter", "query:page"], ["pagination.limit", "Page size (short page = last)", "100"],
+         ["pagination.start", "First page", "1"]],
+  link_header: [],
+};
+const AUTH_FIELDS = {
+  none: [],
+  bearer: [["auth.token", "Token", "${HUBSPOT_TOKEN}"]],
+  header: [["auth.header_name", "Header", "X-API-Key"], ["auth.header_value", "Value", "${PARTNER_API_KEY}"]],
+  basic: [["auth.username", "User", "me@example.com"], ["auth.password", "Password", "${JIRA_API_TOKEN}"]],
+  "oauth2-client-credentials": [["auth.token_url", "Token URL", "https://…/oauth2/token"], ["auth.client_id", "Client id", "${SALESFORCE_CLIENT_ID}"],
+    ["auth.client_secret", "Client secret", "${SALESFORCE_CLIENT_SECRET}"], ["auth.scope", "Scope", "(optional)"],
+    ["auth.instance_url_field", "Instance URL field", "instance_url"]],
+};
+const flat = (o, pre = "", out = {}) => { for (const [k, v] of Object.entries(o || {})) {
+  if (v && typeof v === "object" && !Array.isArray(v) && !["params", "headers", "body"].includes(k)) flat(v, pre + k + ".", out); else out[pre + k] = v; } return out; };
+const kvText = o => Object.entries(o || {}).map(([k, v]) => `${k}=${v}`).join("\n");
+const kvParse = t => Object.fromEntries(t.split("\n").map(l => l.trim()).filter(Boolean).map(l => { const i = l.indexOf("="); return i < 0 ? [l, ""] : [l.slice(0, i).trim(), l.slice(i + 1).trim()]; }));
+function httpField([key, label, ph, opts], v, wide) {
+  const input = opts ? h("select", { "data-h": key }, opts.map(o => h("option", { value: o, selected: o === (v ?? opts[0]) }, o.replace(/_/g, " "))))
+    : h("input.mono", { "data-h": key, value: v ?? "", placeholder: ph || "" });
+  return h("label.f" + (wide ? ".wide" : ""), h("span", label), input);
+}
+async function httpForm(keep = {}) {
+  if (!HTTP) HTTP = await GET("/api/fl/http-presets").catch(() => ({ presets: {}, pagination: Object.keys(PAGE_FIELDS), auth: Object.keys(AUTH_FIELDS) }));
+  const f = flat(keep), ptype = f["pagination.type"] || "none", atype = f["auth.type"] || "none";
+  const body = keep.body == null ? "" : typeof keep.body === "string" ? keep.body : JSON.stringify(keep.body, null, 2);
+  const area = (key, label, v, ph) => h("label.f.wide", h("span", label), h("textarea", { "data-h": key, placeholder: ph, rows: key === "body" ? 6 : 2 }, v));
+  $("conn").replaceChildren(
+    h("label.f.wide", h("span", "Preset"), h("select", { id: "hPreset" },
+      Object.entries(HTTP.presets || {}).map(([k, p]) => h("option", { value: k, selected: k === (keep.preset || "generic") }, p.label))),
+      h("small", "Fills the form with an API's usual settings; every field stays editable. Generic works for any JSON API.")),
+    h("h4", "Request"),
+    httpField(["url", "URL", "https://api.example.com/v1/items  (or a path, with OAuth2's instance URL)"], f.url, true),
+    httpField(["method", "Method", "", ["GET", "POST", "PUT"]], f.method),
+    httpField(["records_path", "Records at", "data  ·  results  ·  data.orders.edges[*].node  (empty: the response)"], f.records_path),
+    area("params", "Query parameters (name=value per line)", kvText(keep.params), "updated_since={since}\nlimit=100"),
+    area("headers", "Headers (name=value per line)", kvText(keep.headers), "Accept-Version=2"),
+    area("body", "JSON body (POST/PUT, GraphQL)", body, '{"query": "…", "variables": {}}'),
+    h("small.wide.muted", "{since}, {since_iso_ms}, {since_ms} and {since_s} are filled from the incremental cursor in the URL, parameters, headers and body."),
+    h("h4", "Pagination"),
+    httpField(["pagination.type", "Type", "", HTTP.pagination || Object.keys(PAGE_FIELDS)], ptype),
+    ...PAGE_FIELDS[ptype].map(d => httpField(d, f[d[0]])),
+    ptype !== "none" ? httpField(["pagination.has_more_path", "Stop when false", "has_more  (optional)"], f["pagination.has_more_path"]) : null,
+    ptype !== "none" ? httpField(["pagination.max_pages", "Max pages per sync", "1000"], f["pagination.max_pages"]) : null,
+    h("h4", "Incremental sync"),
+    httpField(["incremental.field", "Cursor field (in a record)", "updatedAt  ·  SystemModstamp  (empty: full sync each time)"], f["incremental.field"]),
+    httpField(["incremental.type", "Cursor type", "", ["timestamp", "number", "string"]], f["incremental.type"]),
+    httpField(["incremental.initial", "Start from", "2024-01-01T00:00:00Z"], f["incremental.initial"]),
+    httpField(["incremental.overlap_s", "Overlap (s)", "60"], f["incremental.overlap_s"]),
+    httpField(["incremental.restart_after_records", "Restart a query after", "10000  (APIs that cap results per query)"], f["incremental.restart_after_records"]),
+    httpField(["interval_s", "Sync every (s)", "60"], f.interval_s),
+    httpField(["max_rps", "Max requests/s", "(no limit)"], f.max_rps),
+    h("h4", "Authentication"),
+    httpField(["auth.type", "Type", "", HTTP.auth || Object.keys(AUTH_FIELDS)], atype),
+    ...AUTH_FIELDS[atype].map(d => httpField(d, f[d[0]])),
+    atype !== "none" ? h("small.wide.muted", "Secrets are references such as ${HUBSPOT_TOKEN}: set them in /opt/feature-lake/feature-lake.env. They are filled in only when the sync job starts.") : null);
+  $("hPreset").onchange = () => {
+    const p = HTTP.presets[$("hPreset").value];
+    if (p) { httpForm({ ...JSON.parse(JSON.stringify(p.connection)), preset: $("hPreset").value }); changed(); }
+  };
+  $("conn").querySelectorAll('[data-h="pagination.type"], [data-h="auth.type"]').forEach(sel => sel.onchange = () => { httpForm(readHttp()); changed(); });
+}
+function readHttp() {
+  const c = { preset: $("hPreset")?.value || "generic" };
+  const num = new Set(["interval_s", "max_rps", "pagination.limit", "pagination.start", "pagination.max_pages", "incremental.overlap_s", "incremental.restart_after_records"]);
+  $("conn").querySelectorAll("[data-h]").forEach(el => {
+    const key = el.dataset.h, raw = el.value.trim();
+    if (raw === "") return;
+    let v = raw;
+    if (key === "params" || key === "headers") v = kvParse(el.value);
+    else if (key === "body") { try { v = JSON.parse(raw); } catch { v = raw; } }
+    else if (num.has(key) && !isNaN(+raw)) v = +raw;
+    const parts = key.split("."); let o = c;
+    parts.slice(0, -1).forEach(p => { o = o[p] = o[p] || {}; });
+    o[parts.at(-1)] = v;
+  });
+  return c;
 }
 
 // ── where it is used ──
@@ -452,21 +561,30 @@ $("discover").onclick = e => act(e.target, async () => {
   changed();
 });
 $("sample").onclick = e => act(e.target, async () => {
-  if (!editing) throw new Error("Save the source first: sampling reads it through Flink.");
+  if (!editing) throw new Error(kind === "http" ? "Save the source first: sampling reads the API's first page." : "Save the source first: sampling reads it through Flink.");
   $("result").replaceChildren(h("div.muted.small", "Reading up to 10 rows (up to 20 s)…"));
   try { const r = await POST(`/api/fl/sources/${enc(editing)}/sample`, { limit: 10 }); $("result").replaceChildren(rowsTable(r.columns, r.rows)); }
   catch (err) { $("result").replaceChildren(h("div.error", err.message)); }
 });
-$("save").onclick = e => act(e.target, async () => {
+$("save").onclick = async e => {
+  const s0 = readForm();
+  if (!await confirmAction({ title: editing ? `Save the source ${editing}?` : `Create the source ${s0.name || ""}?`, ok: editing ? "Save" : "Create",
+      body: [editing ? "Features reading it use the new definition when they are next deployed; running jobs keep the old one."
+                     : "The source is registered: nothing reads it until a feature does.",
+             s0.materialize ? (editing ? "A changed definition makes a new version of its ingest job: redeploy it to apply." : "It is materialized into Fluss: deploy its ingest job afterwards.") : null].filter(Boolean) })) return;
+  act(e.target, async () => {
   const s = readForm();
   const r = editing ? await PUT(`/api/fl/sources/${enc(editing)}`, s) : await POST("/api/fl/sources", s);
   toast(`Saved ${r.name}` + (r.materialize ? ": deploy its ingest job from here or with Redeploy all" : ""));
   edit(r.name);
 }).catch(() => {});
+};
 $("del").onclick = async e => {
   const s = current;
   if (s?.used_by?.length) { toast(`Used by ${s.used_by.join(", ")}: delete or change those features first.`, "warn"); return; }
-  if (!confirm(`Delete the source ${editing}?` + (s?.materialize ? " Its ingest job is stopped; the Fluss table is kept." : ""))) return;
+  if (!await confirmAction({ title: `Delete the source ${editing}?`, ok: "Delete", danger: true,
+      body: [`${editing} is removed from the registry. This cannot be undone.`,
+             s?.materialize ? "Its ingest job is stopped; its Fluss table and data are kept." : null].filter(Boolean) })) return;
   await act(e.target, () => DEL(`/api/fl/sources/${enc(editing)}`));
   location.href = LIST_URL;
 };

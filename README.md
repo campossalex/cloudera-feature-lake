@@ -13,6 +13,7 @@ docker-compose onto the cluster's own services:
 | Event history | Fluss log tables tiered to **Iceberg** tables in the **Hive Metastore** on **HDFS**, readable from Flink, Impala and Hue |
 | Iceberg REST Catalog | optional read path (training sets) when it is enabled in the Hive Metastore |
 | Dimensions | a feature-store **PostgreSQL** on `:5433`, streamed with postgres-cdc (Cloudera Manager's PostgreSQL is not touched) |
+| API data | any JSON **HTTP API** (CRM, payments, ticketing, internal REST or GraphQL) synced into Fluss by a Flink job (`connectors/flink-http-scan`) |
 | Feature store app | sources inventory, feature stores, a feature wizard and SQL mode, one Flink job per feature, live diagrams; registry in PostgreSQL |
 | Lookup API | every feature store served by its key from Fluss (pyfluss), `:9052` |
 | Apps | SQL editor, data generators, inference API (pyfluss + ONNX), Grafana, homepage: plain processes on the node |
@@ -27,9 +28,10 @@ The SQL editor on `:8094` has grown into a feature-store application. An admin:
 
 - **registers sources** (`/sources`): Kafka topics in JSON (schema inferred from a sample) or
   Avro (schema from the cluster's Cloudera Schema Registry; the demo's `bet_settlements` is
-  Avro), Fluss tables, and PostgreSQL / MySQL tables through Flink
-  CDC. A Kafka or CDC source can be **materialized** into a Fluss table by one ingest job,
-  optionally **tiered** to Iceberg, so features can replay its history;
+  Avro), Fluss tables, PostgreSQL / MySQL tables through Flink
+  CDC, and **HTTP APIs** (see below). A Kafka or CDC source can be **materialized** into a Fluss table by one ingest job,
+  optionally **tiered** to Iceberg, so features can replay its history; an HTTP API source
+  always is;
 - **defines feature stores** (`/stores`): one Fluss primary-key table each, with a mandatory
   unique key, optional dimensions, any number of features, and `last_updated_at`, written with
   every update. Tiering to Iceberg is optional;
@@ -69,6 +71,10 @@ The SQL editor on `:8094` has grown into a feature-store application. An admin:
   max and null % of its columns from the history, with days that break its checks flagged. The
   period is a parameter: the store's `profile_days` (default 14), or any 1 to 365 days in the tab
   (`?days=30`), the API (`.../profile?days=`), the client and the CLI;
+- **shares jobs between window features**: window features over the same source and window
+  that name the same **job group** run as one Flink job (`fl-<store>-g-<group>`): one read of the
+  source, one window state, one slot. Each stays its own feature (aggregate, column, checks,
+  versions); the seed's `bets_last_10min` and `stake_sum_10min` share `bets_10min`;
 - **groups features for a model** (`/sets`): a **feature set** is a named, versioned list of
   store columns, served in one call (`GET /v1/sets/<set>/<key>`);
 - **computes on-demand features**: a store's **expression columns** (`stake / nullif(avg_stake_7d, 0)`)
@@ -103,6 +109,7 @@ it arrives and scored by two demo jobs that are not features (`flink_sql/06` and
 | `current_loss_streak` | `fl-…-current_loss_streak` | bet_settlements | SQL: `MATCH_RECOGNIZE (L+ W)` | ≥ 6: `RG_ALERT` / `LOSS_STREAK` |
 | `avg_stake_7d` (complete mode) | `fl-…-avg_stake_7d` | bets: Iceberg history, then the live Fluss tail | wizard: event-time `AVG` over 7 days, from history | bet > 5× average: `STAKE_SPIKE` |
 | `kyc_tier`, `balance`, `lifetime_deposits` | `fl-…-player_dimensions` | PostgreSQL `players`, `player_wallets` | wizard: latest value, CDC join | context only |
+| `vip_tier`, `lifecycle_stage`, `self_exclusion_requested` | `fl-…-crm_profile` | `crm_contacts`: the CRM's API, synced into Fluss every minute | wizard: latest value | context only |
 
 The hand-written SQL they came from (`flink_sql/01..08`) stays for reference and as the SQL
 editor's examples; `tests/test_sqlgen.py` checks that the app generates the same jobs.
@@ -122,6 +129,35 @@ editor's examples; `tests/test_sqlgen.py` checks that the app generates the same
                                                 ▼
                 bets ─▶ risk-scoring-kafka-v2 ─▶ risk_scores (Kafka) ─▶ risk_score_log (PostgreSQL) ─▶ Grafana
 ```
+
+## HTTP API sources
+
+Data that lives behind a web API (a CRM, payments, support tickets, a partner's REST or
+GraphQL service) becomes a source like any other: one Flink job, `fl-ingest-<source>`, pulls
+the API on a schedule and upserts every record into a Fluss table by its id. Features and the
+Lookup API read only Fluss; nothing calls the API at lookup time.
+
+The job uses `connectors/flink-http-scan`, a Flink source (`'connector' = 'http-scan'`) that
+keeps its sync position (the incremental cursor and the page it is on) in Flink checkpoints.
+A crash or redeploy resumes at the same page; replayed records are upserts, so nothing is
+duplicated. It is generic: everything is configured, presets only fill the form.
+
+| Setting | Options |
+|---|---|
+| Request | URL, GET/POST/PUT, query parameters, headers, JSON body (GraphQL too) |
+| Records | a path to the array: `results`, `data.orders.edges[*].node`; one JSON path per column |
+| Pagination | `next_url` (Salesforce, Zendesk) · `cursor` in a query param or body field, or the last record's id (HubSpot, Stripe, Slack, GraphQL) · `offset` · `page` · `link_header` (GitHub, Shopify, Okta) · `none`; max pages per sync, an optional "has more" flag |
+| Incremental sync | a cursor field in each record (timestamp, number or string); `{since}`, `{since_iso_ms}`, `{since_ms}`, `{since_s}` in the request; an overlap; restarting a query after N records for APIs that cap results (HubSpot: 10,000) |
+| Limits | sync interval, max requests per second, retries on 429 and 5xx (honouring `Retry-After`) |
+| Auth | none, bearer, a header, basic, OAuth2 client credentials (Salesforce's `instance_url` too) |
+
+Secrets are references such as `${HUBSPOT_TOKEN}`, set in `/opt/feature-lake/feature-lake.env`.
+The registry stores only the reference; the value is filled in when the job is submitted.
+Presets: **Generic**, **HubSpot** (CRM search) and **Salesforce** (SOQL). The demo's
+`crm_contacts` reads a mock HubSpot served by the outlier generator, so it needs no account.
+
+Build the connector once (Docker): `connectors/flink-http-scan/build.sh`; `bin/render.sh`
+copies it to `/opt/feature-lake/connectors/`, and each HTTP ingest job loads it with `ADD JAR`.
 
 ## Prerequisites
 
@@ -188,8 +224,8 @@ deploys the two scoring jobs. It ends by printing the URLs.
 
 | Command | What it does |
 |---|---|
-| `./install.sh` | complete mode: 3 ingest jobs (tiered), the 5 feature jobs, 2 scoring jobs. 10 jobs. |
-| `./install.sh --simple` | simple mode: the features read Kafka directly. No Fluss log tables, no lake, no `avg_stake_7d`. 6 jobs. |
+| `./install.sh` | complete mode: 4 ingest jobs (3 topics, tiered; the CRM's API), 7 features in 6 jobs, the history job, 2 scoring jobs. 13 jobs. |
+| `./install.sh --simple` | simple mode: the features read Kafka directly. No lake, no `avg_stake_7d`, no Fluss log tables except the CRM's (an HTTP API source is always synced into Fluss). 8 jobs. |
 | `./install.sh --services-only` | everything except the Flink jobs: define and deploy features yourself in the app |
 | `./install.sh --reset` | `./uninstall.sh --data` first, then a clean install (also the way to switch modes) |
 | `./uninstall.sh` | stop the apps, the SQL Gateway and the Flink session. Data stays; `./install.sh` resumes. |
@@ -292,6 +328,7 @@ decides which ports you can reach; otherwise use an SSH tunnel.
 | `feature_api/` | the lookup API (`:9052`) |
 | `mcp_server/` | the MCP server (`:9053/mcp`): features and operations as tools for LLM agents |
 | `tests/` | `python -m unittest discover -s tests`: SQL generation (golden files), registry, API, lookup API; no cluster needed |
+| `connectors/flink-http-scan/` | the HTTP API source connector (Java, Flink 1.20): `build.sh` builds and tests it in Docker |
 | `flink_sql/01..08` | the original hand-written pipeline: reference, SQL editor examples, and the scoring jobs |
 | `postgres/` | schema, CDC setup and the alert sink table |
 | `datagen/`, `inference_service/`, `grafana/`, `homepage/` | the other apps |
