@@ -69,6 +69,15 @@ body.fl-shell { box-sizing: border-box; padding: var(--top) 0 0 var(--side); }
 .fl-side .fl-bottom { margin-top: auto; padding-top: 8px; border-top: 1px solid var(--border); }
 .fl-side .fl-bottom a { font-size: 12.5px; padding: 4px 10px; }
 .fl-side .fl-collapse { margin-top: 6px; color: var(--muted); cursor: pointer; }
+/* Components: the section name is a button that collapses its list. */
+.fl-side .fl-sectoggle { display: flex; align-items: center; justify-content: space-between; gap: 6px;
+                         width: calc(100% - 20px); padding: 2px 0; border: 0; background: none; cursor: pointer;
+                         font-family: inherit; border-radius: 4px; }
+.fl-side .fl-sectoggle:hover { color: var(--fg); }
+.fl-side .fl-sectoggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.fl-side .fl-chev { width: 14px; height: 14px; transition: transform .15s; }
+:root[data-components="collapsed"] .fl-side .fl-chev { transform: rotate(-90deg); }
+:root[data-components="collapsed"] .fl-side #flLinks { display: none; }
 :root[data-sidebar="collapsed"] .fl-side .fl-collapse .wicon { transform: scaleX(-1); }
 .fl-newwrap { position: relative; }
 .fl-side button.fl-new { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; padding: 7px 10px;
@@ -78,12 +87,15 @@ body.fl-shell { box-sizing: border-box; padding: var(--top) 0 0 var(--side); }
 .fl-side button.fl-new .wicon { color: inherit; }
 /* Collapsed (or narrow): icons only; the section names go. */
 :root[data-sidebar="collapsed"] .fl-side :is(nav, .fl-bottom, .fl-new, .fl-collapse) span,
-:root[data-sidebar="collapsed"] .fl-side .fl-sec { display: none; }
+:root[data-sidebar="collapsed"] .fl-side .fl-sec:not(.fl-sectoggle) { display: none; }
+:root[data-sidebar="collapsed"] .fl-side .fl-sectoggle { justify-content: center; width: 100%; margin: 6px 0 4px; }
+:root[data-sidebar="collapsed"] .fl-side .fl-sectoggle span { display: none; }
 :root[data-sidebar="collapsed"] .fl-side nav .fl-sec + a { margin-top: 10px; }
 :root[data-sidebar="collapsed"] .fl-side :is(nav, .fl-bottom) a,
 :root[data-sidebar="collapsed"] .fl-side .fl-collapse { justify-content: center; padding: 8px 0; }
 @media (max-width: 900px) {
-  .fl-side :is(nav, .fl-bottom, .fl-new) span, .fl-side .fl-sec { display: none; }
+  .fl-side :is(nav, .fl-bottom, .fl-new) span, .fl-side .fl-sec:not(.fl-sectoggle) { display: none; }
+  .fl-side .fl-sectoggle { justify-content: center; width: 100%; margin: 6px 0 4px; }
   .fl-side :is(nav, .fl-bottom) a { justify-content: center; padding: 8px 0; }
   .fl-side .fl-collapse { display: none; }
   .fl-brand span { display: none; }

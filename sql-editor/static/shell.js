@@ -6,6 +6,8 @@
 
 // Before first paint: a collapsed sidebar stays collapsed (no flash).
 try { if (localStorage.getItem("featureLake.sidebar") === "collapsed") document.documentElement.dataset.sidebar = "collapsed"; } catch {}
+// Likewise the Components list.
+try { if (localStorage.getItem("featureLake.components") === "collapsed") document.documentElement.dataset.components = "collapsed"; } catch {}
 
 const FL_ICONS = {
   store: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3"/><path d="M17 15v6M14 18h6"/>',
@@ -18,6 +20,7 @@ const FL_ICONS = {
   explore: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   collapse: '<path d="M4 4v16"/><path d="M20 12H9M13 8l-4 4 4 4"/>',
+  chevron: '<path d="M6 9l6 6 6-6"/>',
   flink: '<path d="M4 17c4 0 4-10 8-10s4 10 8 10"/><path d="M4 7h4"/><path d="M16 17h4"/>',
   chart: '<path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/>',
   api: '<path d="M4 12h4l2-5 4 10 2-5h4"/>',
@@ -80,7 +83,8 @@ function appShell(active, crumbs = []) {
     `<nav>${FL_NAV.map(([sec, items]) => `<div class="fl-sec">${sec}</div>` + items.map(([k, label, href, ic]) =>
       `<a href="${href}" title="${label}"${k === active ? ' class="on" aria-current="page"' : ""}>${flIcon(ic)}<span>${label}</span></a>`
     ).join("")).join("")}</nav>` +
-    `<div class="fl-bottom"><div class="fl-sec">Components</div><div id="flLinks"></div>` +
+    `<div class="fl-bottom"><button type="button" id="flCompToggle" class="fl-sec fl-sectoggle" aria-controls="flLinks">` +
+    `<span>Components</span>${flIcon("chevron", "wicon fl-chev")}</button><div id="flLinks"></div>` +
     `<button type="button" id="flCollapse" class="fl-collapse" aria-label="Collapse menu" title="Collapse menu">` +
     `${flIcon("collapse")}<span>Collapse menu</span></button></div>`;
 
@@ -97,6 +101,22 @@ function flWire() {
       `<a target="_blank" rel="noopener" href="${location.protocol}//${location.hostname}:${l.port}${l.path}" ` +
       `title="${flEsc(l.title)}: ${flEsc(l.desc)}">${flIcon(l.icon)}<span>${flEsc(l.title)}</span></a>`).join("");
   }).catch(() => {});
+
+  // Components: collapse and expand the list, remembered per browser.
+  const comp = g("flCompToggle");
+  const compSync = () => {
+    const open = document.documentElement.dataset.components !== "collapsed";
+    comp.setAttribute("aria-expanded", open);
+    comp.title = open ? "Collapse components" : "Expand components";
+    comp.setAttribute("aria-label", comp.title);
+  };
+  compSync();
+  comp.onclick = () => {
+    const root = document.documentElement, collapse = root.dataset.components !== "collapsed";
+    if (collapse) root.dataset.components = "collapsed"; else delete root.dataset.components;
+    try { localStorage.setItem("featureLake.components", collapse ? "collapsed" : "open"); } catch {}
+    compSync();
+  };
 
   g("flCollapse").onclick = () => {
     const root = document.documentElement, collapsed = root.dataset.sidebar !== "collapsed";
