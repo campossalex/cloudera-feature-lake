@@ -31,6 +31,7 @@ from faker import Faker
 from kafka import KafkaProducer
 
 from avro_kafka import AvroValues, money, now_millis
+from live_rates import Bucket, LiveRates, Meter, serve
 
 fake = Faker()
 random.seed(42)
@@ -56,23 +57,25 @@ MIN_FREQ_MS     = int(config["GENERATOR"]["min_event_freq_ms"])
 MAX_FREQ_MS     = int(config["GENERATOR"]["max_event_freq_ms"])
 NUM_PLAYERS     = int(os.environ.get("NUM_PLAYERS") or NUM_PLAYERS)
 
-# Stress tests: fixed rates per topic instead of the demo's 300-600 ms pause per bet.
-# BETS_PER_SECOND = 0 (default) keeps the demo's pace. Settlements always settle real bets
-# (a share of them, SETTLEMENTS_PER_SECOND / BETS_PER_SECOND), so the rate can't exceed
-# the bets'; logins are drawn independently. Set in the environment or in [GENERATOR].
+# Event rates per topic, changed live from the Load generator UI (live_rates.py, on
+# LOADGEN_PORT, 9054). None = the demo pace: a bet every 300-600 ms, a login
+# every 50 bets, each bet settled 30-120 s later. Settlements settle real bets (a share of
+# them), so their rate can't exceed the bets'. Starting values: [GENERATOR] or the
+# environment (BETS_PER_SECOND, SETTLEMENTS_PER_SECOND, LOGINS_PER_SECOND).
 def _rate(name, default="0"):
     return float(os.environ.get(name.upper()) or config["GENERATOR"].get(name, default))
-BETS_PER_SECOND        = _rate("bets_per_second")
-SETTLEMENTS_PER_SECOND = _rate("settlements_per_second")
-LOGINS_PER_SECOND      = _rate("logins_per_second")
-STRESS  = BETS_PER_SECOND > 0
-VERBOSE = BETS_PER_SECOND <= 20          # above that, a rate line every 10 s instead
-SETTLE_SHARE = min(1.0, SETTLEMENTS_PER_SECOND / BETS_PER_SECOND) if STRESS and SETTLEMENTS_PER_SECOND else 1.0
+INITIAL_RATES = {"bets": _rate("bets_per_second"), "settlements": _rate("settlements_per_second"),
+                 "logins": _rate("logins_per_second")}
+CONTROL_PORT = int(os.environ.get("LOADGEN_PORT") or 9054)        # the Load generator UI and its API
+APP_URL = os.environ.get("FEATURELAKE_APP_URL", "http://127.0.0.1:8094").rstrip("/")
+MAX_PER_TOPIC = float(os.environ.get("LOADGEN_MAX_PER_SECOND") or 10000)
+MAX_TOTAL = float(os.environ.get("LOADGEN_MAX_TOTAL") or 20000)
+DEMO_BETS_PER_SECOND = 2000 / (MIN_FREQ_MS + MAX_FREQ_MS)
+MAX_PENDING = 2_000_000          # bets awaiting settlement kept in memory, at most
 # New players are added to PostgreSQL progressively, this many per second (in batches every
 # few seconds), so neither PostgreSQL nor the CDC job takes them all at once; events only
 # go to players already added.
 SEED_PLAYERS_PER_SECOND = _rate("seed_players_per_second", "1000")
-LOGINS_PER_BET = LOGINS_PER_SECOND / BETS_PER_SECOND if STRESS and LOGINS_PER_SECOND else 1 / 50
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 SPORTS    = ["football", "basketball", "tennis", "horse_racing", "cricket",
@@ -272,89 +275,195 @@ TEST_PLAYER = {
 
 
 # ── Main loop ──────────────────────────────────────────────────────────────────
-def main():
-    seed_start()
-    if LOADED < NUM_PLAYERS:
-        print(f"  adding the other {NUM_PLAYERS - LOADED} at {SEED_PLAYERS_PER_SECOND:g}/s in the background", flush=True)
-        threading.Thread(target=seed_loop, name="seed", daemon=True).start()
+# The main process seeds players, serves the control API and measures; WORKERS producer
+# processes send the events. A raised rate is split evenly between them (one Python process
+# tops out near 3,000 events/s); at the demo pace only worker 0 sends, printing each event.
+WORKERS = max(1, int(os.environ.get("LOADGEN_WORKERS") or min(4, os.cpu_count() or 1)))
+KEYS = ("bets", "settlements", "logins")
 
+
+def worker(idx, targets, counts, pending_n, loaded):
+    """One producer process. targets: shared rates per KEYS (-1 = demo pace); counts and
+    pending_n: this worker's events sent per key and bets awaiting settlement."""
+    global LOADED
+    random.seed(os.getpid() ^ int(time.time() * 1000))
     producer = KafkaProducer(
         bootstrap_servers=BOOTSTRAP,
         key_serializer=str.encode,          # keyed by player_id: a player's events stay in one partition, in order
-        linger_ms=20 if STRESS else 0,
-        batch_size=512 * 1024 if STRESS else 16384,
-        buffer_memory=128 * 1024 * 1024 if STRESS else 32 * 1024 * 1024,
+        linger_ms=5,
+        batch_size=512 * 1024,
+        buffer_memory=128 * 1024 * 1024,
     )
-
     # Bets waiting for settlement: a heap of (settle_after, player_id, bet_id, stake),
     # so the earliest is always first whatever the random delays.
     settlement_avro = AvroValues(SCHEMA_REGISTRY, T_SETTLEMENTS, "bet_settlement.avsc")
-    print(f"  bet_settlements: Avro, subject {settlement_avro.subject} (schema id {settlement_avro.schema_id})")
+    if idx == 0:
+        print(f"  bet_settlements: Avro, subject {settlement_avro.subject} (schema id {settlement_avro.schema_id})", flush=True)
     pending = []
-    iteration = 0
+    buckets = {k: Bucket() for k in ("bets", "logins")}
     login_credit = 0.0
-    next_ts = time.time()
-    report_ts, counts = time.time(), {"bets": 0, "settlements": 0, "logins": 0}
-
-    print(f"baseline_generator started: {NUM_PLAYERS} players (+ {TEST_PLAYER['player_id']}), {LOADED} loaded")
-    print(f"  Kafka: {BOOTSTRAP}")
-    if STRESS:
-        print(f"  rates: {BETS_PER_SECOND:g} bets/s, ~{BETS_PER_SECOND * SETTLE_SHARE:g} settlements/s"
-              f" ({SETTLE_SHARE:.0%} of bets settle), ~{BETS_PER_SECOND * LOGINS_PER_BET:g} logins/s", flush=True)
+    last = next_demo_bet = time.time()
+    base = idx * len(KEYS)
 
     while True:
-        player = random_player()
+        now_ts = time.time()
+        dt, last = now_ts - last, now_ts
+        LOADED = loaded.value
+        t = {k: (None if targets[i] < 0 else targets[i] / WORKERS) for i, k in enumerate(KEYS)}
+        demo = {k: v is None for k, v in t.items()}
+        verbose = idx == 0 and all(demo.values())       # demo pace: a line per event
+
+        # Bets: the demo's random pause (worker 0 only), or this worker's share of the rate
+        if demo["bets"]:
+            n_bets = 0
+            if idx == 0 and now_ts >= next_demo_bet:
+                n_bets = 1
+                next_demo_bet = now_ts + random.randint(MIN_FREQ_MS, MAX_FREQ_MS) / 1000
+        else:
+            n_bets = buckets["bets"].take(dt, t["bets"])
+        bet_rate = t["bets"] or DEMO_BETS_PER_SECOND
+        settle_share = 1.0 if demo["settlements"] else min(1.0, t["settlements"] / bet_rate)
+        players = []
+        for _ in range(n_bets):
+            player = random_player()
+            players.append(player)
+            bet, bet_id, stake = make_bet(player)
+            producer.send(T_BETS, key=player["player_id"], value=to_json(bet))
+            if verbose:
+                print(f"[BET] {bet_id} player={player['player_id']} "
+                      f"type={bet['bet_type']} sport={bet['sport']} "
+                      f"stake={stake} odds={bet['odds']}", flush=True)
+            # Its settlement 30–120 s later (with a settlement rate, only that share of the bets)
+            if (settle_share >= 1 or random.random() < settle_share) and len(pending) < MAX_PENDING // WORKERS:
+                heapq.heappush(pending, (now_ts + random.uniform(30, 120), player["player_id"], bet_id, stake))
 
         # Settle pending bets whose delay has elapsed
-        now_ts = time.time()
+        n_set = 0
         while pending and pending[0][0] <= now_ts:
             _, pid, bid, stake = heapq.heappop(pending)
             settlement = make_settlement(pid, bid, stake)
             producer.send(T_SETTLEMENTS, key=pid, value=settlement_avro(settlement))
-            counts["settlements"] += 1
-            if VERBOSE:
-                print(f"[SET] {bid} → {settlement['outcome']} payout={settlement['payout_amount']}")
+            n_set += 1
+            if verbose:
+                print(f"[SET] {bid} → {settlement['outcome']} payout={settlement['payout_amount']}", flush=True)
 
-        # Logins: LOGINS_PER_BET per bet on average (demo: one every 50), each for a random player
-        login_credit += LOGINS_PER_BET
-        while login_credit >= 1:
-            login_credit -= 1
-            who = player if not STRESS else random_player()
+        # Logins: one every 50 of this worker's bets (demo), or its share of the rate
+        if demo["logins"]:
+            login_credit += n_bets / 50
+            n_log = int(login_credit)
+            login_credit -= n_log
+        else:
+            n_log = buckets["logins"].take(dt, t["logins"])
+        for i in range(n_log):
+            who = players[i] if verbose and i < len(players) else random_player()
             producer.send(T_LOGINS, key=who["player_id"], value=to_json(make_login(who)))
-            counts["logins"] += 1
-            if VERBOSE:
-                print(f"[LOG] player={who['player_id']} country={who['country']}")
+            if verbose:
+                print(f"[LOG] player={who['player_id']} country={who['country']}", flush=True)
 
-        # Place a bet
-        bet, bet_id, stake = make_bet(player)
-        producer.send(T_BETS, key=player["player_id"], value=to_json(bet))
-        counts["bets"] += 1
-        if VERBOSE:
-            print(f"[BET] {bet_id} player={player['player_id']} "
-                  f"type={bet['bet_type']} sport={bet['sport']} "
-                  f"stake={stake} odds={bet['odds']}")
+        counts[base] += n_bets
+        counts[base + 1] += n_set
+        counts[base + 2] += n_log
+        pending_n[idx] = len(pending)
 
-        # Schedule its settlement 30–120 s later (in stress mode, only SETTLE_SHARE of the bets)
-        if SETTLE_SHARE >= 1 or random.random() < SETTLE_SHARE:
-            delay = random.uniform(30, 120)
-            heapq.heappush(pending, (now_ts + delay, player["player_id"], bet_id, stake))
+        # Sleep until the next event is due (at most 50 ms, so rate changes and
+        # settlements are picked up promptly).
+        waits = [0.05]
+        if not demo["bets"]:
+            waits.append(buckets["bets"].wait(t["bets"]))
+        elif idx == 0:
+            waits.append(max(0.0, next_demo_bet - time.time()))
+        if not demo["logins"]:
+            waits.append(buckets["logins"].wait(t["logins"]))
+        if pending:
+            waits.append(max(0.0, pending[0][0] - time.time()))
+        pause = min(waits)
+        if pause > 0.0005:
+            time.sleep(pause)
 
-        iteration += 1
-        if not STRESS:
-            time.sleep(random.randint(MIN_FREQ_MS, MAX_FREQ_MS) / 1000)
-            continue
+
+_feeds = {"at": 0.0, "by_topic": {}}
+
+
+def _refresh_feeds():
+    try:
+        import urllib.request
+        with urllib.request.urlopen(f"{APP_URL}/api/fl/sources", timeout=20) as r:
+            srcs = json.load(r).get("sources", [])
+        _feeds["by_topic"] = {(s.get("connection") or {}).get("topic"): {
+            "source": s["name"], "format": s.get("format"), "used_by": s.get("used_by", [])}
+            for s in srcs if s.get("kind") == "kafka"}
+    except Exception:
+        pass
+
+
+def feeds():
+    """Per generator key: the FeatureLake Kafka source on its topic and the features it feeds,
+    from the app's API, refreshed in the background every 60 s (empty until the app answers)."""
+    if time.time() - _feeds["at"] > 60:
+        _feeds["at"] = time.time()
+        threading.Thread(target=_refresh_feeds, name="feeds", daemon=True).start()
+    topics = {"bets": T_BETS, "settlements": T_SETTLEMENTS, "logins": T_LOGINS}
+    return {k: _feeds["by_topic"].get(t, {}) for k, t in topics.items()}
+
+
+def main():
+    import multiprocessing as mp
+    seed_start()
+
+    ctx = mp.get_context("fork")
+    targets = ctx.Array("d", [-1.0] * len(KEYS), lock=False)
+    counts = ctx.Array("q", [0] * (len(KEYS) * WORKERS), lock=False)   # per worker and key; each writes its own
+    pending_n = ctx.Array("q", [0] * WORKERS, lock=False)
+    loaded = ctx.Value("q", LOADED, lock=False)
+
+    rates = LiveRates(INITIAL_RATES, MAX_PER_TOPIC, MAX_TOTAL)
+    meter = Meter()
+
+    def publish():
+        for i, k in enumerate(KEYS):
+            v = rates.current()[k]
+            targets[i] = -1.0 if v is None else v
+    publish()
+    procs = [ctx.Process(target=worker, args=(i, targets, counts, pending_n, loaded), name=f"producer-{i}", daemon=True)
+             for i in range(WORKERS)]
+    for p in procs:
+        p.start()
+    # Threads only after the fork, so the producers don't inherit a thread's held locks.
+    if LOADED < NUM_PLAYERS:
+        print(f"  adding the other {NUM_PLAYERS - LOADED} at {SEED_PLAYERS_PER_SECOND:g}/s in the background", flush=True)
+        threading.Thread(target=seed_loop, name="seed", daemon=True).start()
+
+    serve(CONTROL_PORT, rates, meter, lambda: {
+        "topics": {"bets": T_BETS, "settlements": T_SETTLEMENTS, "logins": T_LOGINS},
+        "demo": {"bets": round(DEMO_BETS_PER_SECOND, 2), "settlements": round(DEMO_BETS_PER_SECOND, 2),
+                 "logins": round(DEMO_BETS_PER_SECOND / 50, 3)},
+        "players": LOADED, "pending_settlements": sum(pending_n), "workers": WORKERS, "sources": feeds()})
+
+    print(f"baseline_generator started: {NUM_PLAYERS} players (+ {TEST_PLAYER['player_id']}), {LOADED} loaded")
+    print(f"  Kafka: {BOOTSTRAP}; rates: {rates.current()} (None = demo pace), {WORKERS} producer processes, "
+          f"Load generator UI on :{CONTROL_PORT}", flush=True)
+
+    # Every 0.25 s: pass the targets on (and an expired reset), and count what was sent.
+    prev = [0] * len(KEYS)
+    report_ts, report = time.time(), [0] * len(KEYS)
+    while True:
+        time.sleep(0.25)
+        now_ts = time.time()
+        publish()
+        loaded.value = LOADED
+        if not all(p.is_alive() for p in procs):
+            raise SystemExit("a producer process died: see the lines above")
+        tot = [sum(counts[w * len(KEYS) + i] for w in range(WORKERS)) for i in range(len(KEYS))]
+        for i, k in enumerate(KEYS):
+            meter.add(k, tot[i] - prev[i], now_ts)
+            report[i] += tot[i] - prev[i]
+        prev = tot
         if now_ts - report_ts >= 10:
-            dt = now_ts - report_ts
-            print("[RATE] " + ", ".join(f"{v / dt:.0f} {k}/s" for k, v in counts.items())
-                  + f", {len(pending)} bets awaiting settlement, {LOADED} players", flush=True)
-            report_ts, counts = now_ts, dict.fromkeys(counts, 0)
-        # Pace to the target: sleep only when ahead of schedule (a late loop catches up).
-        next_ts += 1 / BETS_PER_SECOND
-        ahead = next_ts - time.time()
-        if ahead > 0.002:
-            time.sleep(ahead)
-        elif ahead < -1:
-            next_ts = time.time()   # fell over a second behind: don't burst to catch up
+            if any(v is not None for v in rates.current().values()):
+                dt = now_ts - report_ts
+                print("[RATE] " + ", ".join(f"{report[i] / dt:.0f} {k}/s" for i, k in enumerate(KEYS))
+                      + f", {sum(pending_n)} bets awaiting settlement, {LOADED} players", flush=True)
+            report_ts, report = now_ts, [0] * len(KEYS)
 
 
 if __name__ == "__main__":

@@ -236,6 +236,13 @@ your endpoint needs them) and rerun `./install.sh`.
 - `yarn.containers.vcores`.
 - `heartbeat.timeout` (50 s): a TaskManager that stalls longer is declared lost, and every job on it restarts.
 
+**Load tests** (the Load generator UI on `:9054`, linked from the app's Components list and the homepage):
+- It lists the Kafka topics the baseline generator produces (`bets`, `bet_settlements`, `login_events`), with the FeatureLake features each one feeds, and sets each topic's events per second. The generator serves the UI and applies a change within a second: `GET`/`PUT /rates` on `LOADGEN_PORT`. Like the outlier generator's UI, it has no login: keep the port to trusted addresses in the security group.
+- An empty rate or 0 is the demo pace. Settlements settle real bets 30–120 s after placement, so their rate can't exceed the bets' and follows it with that delay.
+- Limits: `LOADGEN_MAX_PER_SECOND` per topic (10,000) and `LOADGEN_MAX_TOTAL` (20,000), in `feature-lake.env`. Rates go back to the demo pace after the time chosen on the page (10 min by default), on *Reset*, or when the generator restarts.
+- `LOADGEN_WORKERS` producer processes (default: up to 4) split every raised rate; each tops out near 3,000 events/s. At the demo pace only one sends. The page shows the rate actually sent next to the target.
+- Starting rates can still be set in `[GENERATOR]` (`bets_per_second`, ...) or as environment variables.
+
 **What the stress test showed** (2500 bets/s, 1600 settlements/s, 3M players, one 16-core node):
 - The node ran out of CPU. The single TaskManager stalled for about 90 s, so all jobs restarted twice.
 - Scale with parallelism and RocksDB only where there's CPU to spare. Otherwise, add nodes or move the generators off the node.

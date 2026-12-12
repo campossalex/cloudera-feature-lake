@@ -34,6 +34,7 @@ PG_PORT=${PG_PORT:-5433}
 PG_HOST=${PG_HOST:-$FQDN}
 FEATURE_API_PORT=${FEATURE_API_PORT:-9052}
 MCP_PORT=${MCP_PORT:-9053}
+LOADGEN_PORT=${LOADGEN_PORT:-9054}
 SCHEMA_REGISTRY_URL=${SCHEMA_REGISTRY_URL:-http://$FQDN:7788}
 # The feature-store registry (bin/postgres.sh creates the database, the app its tables).
 FEATURELAKE_DB=${FEATURELAKE_DB:-postgresql://root:admin1@$PG_HOST:$PG_PORT/featurelake}

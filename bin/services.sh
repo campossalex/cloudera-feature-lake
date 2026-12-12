@@ -4,7 +4,7 @@
 #   editor     feature-store app + SQL editor (Flask)      :$EDITOR_PORT   (8094)
 #   featureapi feature lookup API (Flask, Fluss lookups)   :$FEATURE_API_PORT (9052)
 #   mcp        MCP server: the two APIs as agent tools     :$MCP_PORT (9053), path /mcp
-#   datagen    baseline event generator → Kafka + Postgres
+#   datagen    baseline event generator → Kafka + Postgres; its Load generator UI on :$LOADGEN_PORT (9054)
 #   outliers   outlier generator, fires archetypes (Flask) :$OUTLIERS_PORT (9050)
 #   inference  inference API, Fluss lookups (Flask)        :$INFERENCE_PORT (9051)
 #   grafana    Grafana OSS, risk alert dashboard           :$GRAFANA_PORT  (3000)
@@ -82,7 +82,9 @@ start_one() {
         launch mcp "$APP/mcp_server" "$VENV/bin/python" -u server.py
       wait_url "http://localhost:$MCP_PORT/health" 30 || warn "MCP server not answering: $LOGS/mcp.log" ;;
     datagen)
-      launch datagen "$APP/datagen" "$VENV/bin/python" -u baseline_generator.py ;;
+      LOADGEN_PORT=$LOADGEN_PORT FEATURELAKE_APP_URL=http://localhost:$EDITOR_PORT \
+        launch datagen "$APP/datagen" "$VENV/bin/python" -u baseline_generator.py
+      wait_url "http://localhost:$LOADGEN_PORT/rates" 60 || warn "Load generator UI not answering: $LOGS/datagen.log" ;;
     outliers)
       launch outliers "$APP/datagen" "$VENV/bin/python" -u outliner_generator.py
       wait_url "http://localhost:$OUTLIERS_PORT/status" 20 || warn "outliers not answering: $LOGS/outliers.log" ;;

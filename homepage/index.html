@@ -409,6 +409,11 @@
         <p>Buttons that publish a burst for one suspicious player — a bot, a geo-hopper, a loss streak, a stake spike — with a live log.</p>
         <div class="meta"><span class="status">checking</span><span class="addr"></span></div>
       </div>
+      <div class="card" data-port="9054">
+        <div class="top"><a data-port="9054" data-path="/" href="#">Load generator</a><span class="lab">Step 6</span></div>
+        <p>Raise the events per second of the Kafka sources (bets, settlements, logins) live, and watch FeatureLake keep up.</p>
+        <div class="meta"><span class="status">checking</span><span class="addr"></span></div>
+      </div>
       <div class="card" data-port="9051">
         <div class="top"><a data-port="9051" data-path="/" href="#">Inference service</a><span class="lab">Step 6</span></div>
         <p><code>POST /score</code> and <code>GET /features/&lt;player_id&gt;</code>: the feature store served to Python with pyfluss.</p>

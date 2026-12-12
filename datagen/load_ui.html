@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Load generator — Betting Features Demo</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Segoe UI', system-ui, sans-serif; background: #0f1117; color: #e2e8f0; min-height: 100vh; padding: 2rem; }
+  h1 { font-size: 1.4rem; font-weight: 600; color: #f8fafc; margin-bottom: .25rem; }
+  .subtitle { font-size: .85rem; color: #64748b; margin-bottom: 1.5rem; max-width: 900px; line-height: 1.5; }
+  a { color: #60a5fa; text-decoration: none; } a:hover { text-decoration: underline; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
+  .stat { background: #1e2130; border: 1px solid #2d3148; border-radius: 10px; padding: 1rem 1.25rem; }
+  .stat b { display: block; font-size: 1.5rem; font-weight: 600; color: #f1f5f9; font-variant-numeric: tabular-nums; }
+  .stat span { font-size: .78rem; color: #64748b; }
+  .panel { background: #1e2130; border: 1px solid #2d3148; border-radius: 10px; padding: .5rem 1rem; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  th { text-align: left; font-size: .72rem; font-weight: 600; color: #64748b; text-transform: uppercase; letter-spacing: .04em;
+       padding: .6rem .5rem; border-bottom: 1px solid #2d3148; }
+  td { padding: .8rem .5rem; border-bottom: 1px solid #262a3d; vertical-align: middle; }
+  tr:last-child td { border-bottom: 0; }
+  .topic { font-weight: 600; color: #f1f5f9; }
+  .muted { color: #64748b; font-size: .78rem; }
+  .badge { font-size: .68rem; font-weight: 700; padding: .15rem .5rem; border-radius: 99px; background: #1a2744; color: #60a5fa;
+           border: 1px solid #1e40af; margin-left: .35rem; }
+  .feeds div { font-size: .8rem; color: #94a3b8; }
+  .rate { display: flex; gap: .35rem; align-items: center; flex-wrap: wrap; }
+  input[type=number], select { background: #0d1117; color: #e2e8f0; border: 1px solid #2d3148; border-radius: 6px;
+                               padding: .4rem .55rem; font: inherit; font-size: .85rem; }
+  input[type=number] { width: 110px; font-variant-numeric: tabular-nums; }
+  input.dirty { border-color: #f59e0b; }
+  .chip { padding: .25rem .55rem; border-radius: 6px; border: 1px solid #2d3148; background: #0d1117; color: #cbd5e1;
+          font-size: .75rem; cursor: pointer; }
+  .chip:hover { border-color: #2563eb; }
+  .sent { min-width: 180px; }
+  .sent b { font-variant-numeric: tabular-nums; color: #f1f5f9; }
+  .bar { height: 6px; border-radius: 3px; background: #0d1117; margin-top: .35rem; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: #4ade80; transition: width .4s; }
+  .bar i.low { background: #f59e0b; }
+  .foot { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; margin-top: 1rem; font-size: .85rem; }
+  .grow { flex: 1; }
+  .btn { padding: .55rem 1rem; border: none; border-radius: 6px; font-size: .85rem; font-weight: 600; cursor: pointer;
+         background: #2563eb; color: #fff; }
+  .btn:hover:not(:disabled) { background: #1d4ed8; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn.ghost { background: #1e2130; border: 1px solid #2d3148; color: #e2e8f0; }
+  .btn.ghost:hover { background: #262a3d; }
+  .notes { font-size: .78rem; color: #64748b; margin-top: 1rem; line-height: 1.6; max-width: 900px; }
+  .banner { padding: .6rem .9rem; border-radius: 8px; font-size: .85rem; margin-bottom: 1rem; }
+  .banner.err { background: #3b1219; color: #fca5a5; border: 1px solid #7f1d1d; }
+  .banner.ok { background: #0f2a1d; color: #86efac; border: 1px solid #166534; }
+  dialog { margin: auto; background: #1e2130; color: #e2e8f0; border: 1px solid #2d3148; border-radius: 10px; padding: 1.25rem 1.5rem;
+           max-width: 520px; box-shadow: 0 12px 36px rgba(0,0,0,.5); }
+  dialog::backdrop { background: rgba(0,0,0,.55); }
+  dialog h2 { font-size: 1.05rem; margin-bottom: .75rem; }
+  dialog p, dialog li { font-size: .85rem; color: #cbd5e1; line-height: 1.5; margin-bottom: .5rem; }
+  dialog ul { padding-left: 1.2rem; margin-bottom: .5rem; }
+  dialog .actions { display: flex; justify-content: flex-end; gap: .5rem; margin-top: 1rem; }
+</style>
+</head>
+<body>
+<h1>Load generator</h1>
+<p class="subtitle">Raise the events per second of the demo's Kafka sources, to see how the FeatureLake ingest and feature jobs
+  and the Lookup API keep up. The baseline generator sends the events and applies a new rate within a second, with no restart.
+  Only the Kafka topics it produces are here; CDC, Fluss and HTTP sources keep their own pace.</p>
+
+<div id="banner"></div>
+<div class="stats" id="stats"></div>
+<div class="panel"><table>
+  <thead><tr><th>Kafka source</th><th>Feeds</th><th>Now</th><th>New rate (events/s)</th><th>Sent (last 5 s)</th></tr></thead>
+  <tbody id="rows"><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
+</table></div>
+<div class="foot">
+  <label>Back to the demo pace after
+    <select id="resetAfter">
+      <option value="5">5 min</option><option value="10" selected>10 min</option><option value="30">30 min</option>
+      <option value="60">1 hour</option><option value="0">never (until Reset)</option>
+    </select></label>
+  <span class="grow"></span>
+  <button class="btn ghost" id="resetAll">Reset all to demo pace</button>
+  <button class="btn" id="apply" disabled>Apply</button>
+</div>
+<p class="notes" id="notes"></p>
+
+<dialog id="dlg"><form method="dialog">
+  <h2 id="dlgTitle"></h2><div id="dlgBody"></div>
+  <div class="actions"><button class="btn ghost" value="cancel" autofocus>Cancel</button><button class="btn" id="dlgOk" value="ok"></button></div>
+</form></dialog>
+
+<script>
+const KEYS = ["bets", "settlements", "logins"];
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const fmtN = v => v === null || v === undefined ? "–" : (+v).toLocaleString(undefined, { maximumFractionDigits: v < 10 ? 2 : 0 });
+let state = null;
+const edits = {};          // key -> the rate typed (number) or null (demo pace), until applied
+
+async function call(method, body) {
+  const r = await fetch("rates", { method, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+  return d;
+}
+
+function ask(title, bodyHtml, ok) {
+  return new Promise(resolve => {
+    $("dlgTitle").textContent = title; $("dlgBody").innerHTML = bodyHtml; $("dlgOk").textContent = ok;
+    $("dlg").onclose = () => resolve($("dlg").returnValue === "ok");
+    $("dlg").returnValue = ""; $("dlg").showModal();
+  });
+}
+
+function banner(msg, kind) {
+  $("banner").innerHTML = msg ? `<div class="banner ${kind}">${esc(msg)}</div>` : "";
+  if (kind === "ok") setTimeout(() => banner(""), 4000);
+}
+
+async function refresh() {
+  try { state = await call("GET"); }
+  catch (e) { banner(`The generator did not answer: ${e.message}`, "err"); return; }
+  if ($("banner").textContent.startsWith("The generator")) banner("");
+  const sig = JSON.stringify([state.topics, state.sources || {}]);
+  if ($("rows").dataset.sig !== sig) { $("rows").dataset.sig = sig; build(); }   // the feeds arrive from FeatureLake
+  update();
+}
+
+function build() {
+  $("rows").innerHTML = KEYS.map(k => {
+    const src = (state.sources || {})[k] || {};
+    const feeds = (src.used_by || []).map(f => `<div>${esc(f)}</div>`).join("") || `<div class="muted">–</div>`;
+    return `<tr>
+      <td><span class="topic">${esc(state.topics[k])}</span>${src.format ? `<span class="badge">${esc(src.format.toUpperCase())}</span>` : ""}
+          ${src.source && src.source !== state.topics[k] ? `<div class="muted">source ${esc(src.source)}</div>` : ""}</td>
+      <td class="feeds">${feeds}</td>
+      <td id="now-${k}"></td>
+      <td><div class="rate"><input type="number" min="0" step="any" placeholder="demo pace" id="in-${k}" aria-label="New rate of ${esc(state.topics[k])}, events per second">
+        ${[["Demo", null], ["100", 100], ["1k", 1000], ["5k", 5000]].map(([l, v]) =>
+          `<button class="chip" type="button" data-k="${k}" data-v="${v ?? ""}">${l}</button>`).join("")}</div></td>
+      <td class="sent"><b id="sent-${k}"></b><div class="bar"><i id="bar-${k}"></i></div></td></tr>`;
+  }).join("");
+  KEYS.forEach(k => $("in-" + k).oninput = e => { const v = e.target.value; edits[k] = v === "" || +v === 0 ? null : +v; markDirty(); });
+  document.querySelectorAll(".chip").forEach(b => b.onclick = () => {
+    const k = b.dataset.k, v = b.dataset.v === "" ? null : +b.dataset.v;
+    $("in-" + k).value = v ?? ""; edits[k] = v; markDirty();
+  });
+}
+
+function update() {
+  const t = state.targets, a = state.actual, d = state.demo;
+  const sent = KEYS.reduce((s, k) => s + (a[k] || 0), 0), raised = KEYS.filter(k => t[k]).length;
+  const left = state.reset_at ? Math.max(0, state.reset_at - Date.now() / 1000) : null;
+  $("stats").innerHTML = [
+    [fmtN(sent) + "/s", "events sent, all topics"],
+    [raised ? `${raised} of ${KEYS.length}` : "none", "topics above the demo pace"],
+    [left === null ? "–" : `${Math.floor(left / 60)}:${String(Math.floor(left % 60)).padStart(2, "0")}`,
+     left === null ? "no automatic reset" : "until back to the demo pace"],
+    [fmtN(state.players), `players the events go to (${state.workers || 1} producer processes)`],
+  ].map(([b, s]) => `<div class="stat"><b>${b}</b><span>${esc(s)}</span></div>`).join("");
+  for (const k of KEYS) {
+    $("now-" + k).innerHTML = t[k] ? `${fmtN(t[k])}/s` : `demo pace<div class="muted">~${fmtN(d[k])}/s</div>`;
+    if (document.activeElement !== $("in-" + k)) $("in-" + k).value = k in edits ? (edits[k] ?? "") : (t[k] || "");
+    $("sent-" + k).textContent = `${fmtN(a[k])}/s` + (t[k] ? ` of ${fmtN(t[k])}/s` : "");
+    const want = t[k] || d[k] || 0, pct = want ? Math.min(100, 100 * (a[k] || 0) / want) : 0;
+    $("bar-" + k).style.width = pct + "%";
+    $("bar-" + k).classList.toggle("low", t[k] > 0 && pct < 90);
+    $("bar-" + k).title = t[k] && pct < 90 ? "Below the target: still ramping up, or the generator can't send this fast" : "";
+  }
+  $("notes").textContent = `Limits: ${fmtN(state.max_per_topic)}/s per topic, ${fmtN(state.max_total)}/s in total ` +
+    `(LOADGEN_MAX_PER_SECOND, LOADGEN_MAX_TOTAL). Settlements settle real bets 30–120 s after they're placed, so they can't ` +
+    `exceed the bets' rate and follow it with that delay (${fmtN(state.pending_settlements)} bets awaiting settlement).`;
+  markDirty();
+}
+
+function changes() {
+  return Object.entries(edits).filter(([k, v]) => (state.targets[k] || null) !== v).map(([k, v]) => [k, state.targets[k] || null, v]);
+}
+function markDirty() {
+  const ch = changes();
+  KEYS.forEach(k => $("in-" + k).classList.toggle("dirty", ch.some(c => c[0] === k)));
+  $("apply").disabled = !ch.length;
+}
+
+$("apply").onclick = async () => {
+  const ch = changes(), mins = +$("resetAfter").value;
+  const lbl = v => v === null ? "the demo pace" : `${fmtN(v)} events/s`;
+  const total = KEYS.reduce((s, k) => s + ((k in edits ? edits[k] : state.targets[k]) || 0), 0);
+  const ok = await ask("Change the load?",
+    `<ul>${ch.map(([k, from, to]) => `<li><b>${esc(state.topics[k])}</b>: ${lbl(from)} → ${lbl(to)}</li>`).join("")}</ul>` +
+    `<p>The generator sends ${fmtN(total)} events/s in total to these topics within a second. Every FeatureLake ingest and ` +
+    `feature job reading them, the Fluss tablet servers and the cluster's CPU take that load.</p>` +
+    (ch.some(c => c[2] !== null) ? `<p>${mins ? `Every raised rate goes back to the demo pace after ${mins} min.` : "The rates stay until you reset them."}</p>` : ""),
+    "Apply");
+  if (!ok) return;
+  try {
+    state = await call("PUT", { rates: Object.fromEntries(ch.map(c => [c[0], c[2]])), reset_after_min: mins });
+    ch.forEach(c => delete edits[c[0]]); update(); banner("Applied: the generator sends at the new rates.", "ok");
+  } catch (e) { banner(e.message, "err"); }
+};
+
+$("resetAll").onclick = async () => {
+  const raised = KEYS.filter(k => state.targets[k]);
+  if (!raised.length && !Object.keys(edits).length) return banner("Every topic already runs at the demo pace.", "ok");
+  const ok = await ask("Reset every topic to the demo pace?",
+    `<p>${raised.map(k => esc(state.topics[k])).join(", ") || "No topic"} ${raised.length === 1 ? "goes" : "go"} back to the demo pace within a second.</p>` +
+    `<p>Bets placed under load are still settled over the next 2 minutes.</p>`, "Reset");
+  if (!ok) return;
+  try {
+    state = await call("PUT", { reset: true });
+    KEYS.forEach(k => delete edits[k]); update(); banner("Every topic is back to the demo pace.", "ok");
+  } catch (e) { banner(e.message, "err"); }
+};
+
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 2000);
+</script>
+</body>
+</html>

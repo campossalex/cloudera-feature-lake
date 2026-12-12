@@ -174,6 +174,7 @@ FLINK_REST_PORT=$FLINK_REST_PORT
 GRAFANA_PORT=$GRAFANA_PORT
 HOMEPAGE_PORT=$HOMEPAGE_PORT
 OUTLIERS_PORT=$OUTLIERS_PORT
+LOADGEN_PORT=$LOADGEN_PORT
 INFERENCE_PORT=$INFERENCE_PORT
 FEATURE_API_PORT=$FEATURE_API_PORT
 SCHEMA_REGISTRY_URL=$SCHEMA_REGISTRY_URL
@@ -355,6 +356,7 @@ cat <<EOF
   Flink UI           http://$H:$FLINK_REST_PORT
   Grafana            http://$H:$GRAFANA_PORT
   Outlier generator  http://$H:$OUTLIERS_PORT
+  Load generator     http://$H:$LOADGEN_PORT     (events/s of the Kafka sources, live)
   Inference API      http://$H:$INFERENCE_PORT       (curl .../features/BOT_001)
   Cloudera Manager   http://$H:7180     Hue http://$H:8888     SMM http://$H:9991
 

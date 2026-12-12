@@ -254,6 +254,11 @@ decides which ports you can reach; otherwise use an SSH tunnel.
 
 ## Demo
 
+To load-test the pipeline, open the **Load generator** on `:9054` (also in the app's
+Components list): it sets the events per second of each Kafka source (`bets`,
+`bet_settlements`, `login_events`) live, shows the rate actually sent, and goes back to the
+demo pace on *Reset* or after the time you choose. CDC, Fluss and HTTP sources keep their pace.
+
 1. Open the outlier generator on `:9050` and fire each archetype, or from the node:
 
    ```bash

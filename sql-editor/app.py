@@ -297,6 +297,7 @@ COMPONENTS = [
     ("Lookup API", "FEATURE_API_PORT", 9052, "/", "api", "GET /v1/stores/<store>/<key>"),
     ("MCP server", "MCP_PORT", 9053, "/health", "api", "Features and operations as tools for LLM agents: /mcp"),
     ("Outlier generator", "OUTLIERS_PORT", 9050, "/", "bolt", "Fire BOT, GEO and SPIKE players"),
+    ("Load generator", "LOADGEN_PORT", 9054, "/", "load", "Raise the events per second of the Kafka sources"),
     ("Inference API", "INFERENCE_PORT", 9051, "/ui", "score", "Live risk scores of the betting demo"),
     ("Homepage", "HOMEPAGE_PORT", 8000, "/", "home", "Every URL of the demo"),
     ("Cloudera Manager", "CM_PORT", 7180, "/", "cloudera", "The cluster: services, roles, configuration"),
